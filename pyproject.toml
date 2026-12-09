@@ -9,6 +9,11 @@ description = "Save the prompts behind your code, replay them with any model, an
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
+authors = [{ name = "8coolguy" }]
+keywords = ["git", "llm", "agents", "prompts", "claude", "codex"]
+
+[project.urls]
+Homepage = "https://github.com/8coolguy/git-intention"
 
 [project.scripts]
 git-intention = "git_intention.cli:main"

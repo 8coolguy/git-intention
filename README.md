@@ -1,161 +1,375 @@
 # git-intention
 
-Save the prompts behind your code. Replay them with any model. Test every model's
-result against the same specs.
+**Save the prompts behind your code. Replay them with any model. Test every model's
+result against the same specs.**
+
+When an agent writes your code, the prompts are the real source, and git throws them
+away. `git intention` keeps them in your repo, ties every commit to the prompt it was
+made for, and lets you rebuild the whole project with a different model from the same
+prompts.
 
 ```
 intentions (a tree):  #1 todo CLI ─▶ #2 add tags ─▶ #3 add due dates
-                                   └▶ #3' add priorities          (forked)
+                                                 └▶ #3' add priorities   (a fork)
 
-runs (branches):      main        base─a─a─┼─b─┼─c          ← you + Opus
-                      run/sonnet  base─s───┼─s─┼─s─s        ← replayed
-                      run/codex   base─x─x─┼─x─┼─x          ← replayed
-                         └ clarification on #2: "tags are case-insensitive" (codex only)
+runs (branches):      main        base─a─a─┼─b─┼─c     ← you + Opus
+                      run/sonnet  base─s───┼─s─┼─s─s   ← replayed by Sonnet
+                      run/codex   base─x─x─┼─x─┼─x     ← replayed by Codex
+                                     └ clarification on #2, codex only:
+                                       "tags are case-insensitive"
 
-spec (fixed):         features.json + tests ──▶ git intention test --all
+spec (fixed):         features.json + tests  ──▶  git intention test --all
 ```
 
 | Concept | What it is | Replayed? |
 |---|---|---|
-| **Intention** | A prompt that sets a goal. Points at its parent, so intentions form a tree. | yes |
-| **Run** | A branch that follows one path through the tree. Its commits carry `Intention: <id>` trailers. | — |
-| **Clarification** | A follow-up for one intention on one run, usually fixing that model's output. | **no** |
-| **Spec** | A feature map plus test files, kept outside the code history and applied to any run. | used by `test` |
+| **Intention** | A prompt that sets a goal. Each one points at its parent, so intentions form a tree. | yes |
+| **Run** | A branch that follows one path through the tree. Its commits carry an `Intention: <id>` trailer. | — |
+| **Clarification** | A follow-up on one intention in one run, usually a fix to that model's output. | **no** |
+| **Spec** | A feature map plus test files. Kept outside the code history and applied to any run. | used by `test` |
+
+---
 
 ## Install
 
-```sh
-pipx install -e ~/dev/git-intention     # provides `git-intention`, so `git intention` works
-```
-
-Or put a launcher on your PATH that runs it from source (this is how it's installed on this machine):
+You need Python 3.10 or newer, git 2.31 or newer, and a POSIX shell. There are no
+runtime dependencies.
 
 ```sh
-printf '#!/bin/sh\nPYTHONPATH="$HOME/dev/git-intention" exec python3 -m git_intention "$@"\n' > ~/.local/bin/git-intention
-chmod +x ~/.local/bin/git-intention
+# with uv (recommended)
+uv tool install git+https://github.com/8coolguy/git-intention
+
+# or with pipx
+pipx install git+https://github.com/8coolguy/git-intention
 ```
 
-For help, use `git intention -h` (`--help` makes git look for a man page).
-
-## Quick start (by hand)
+Either one puts `git-intention` on your PATH, which makes it a git subcommand:
 
 ```sh
-git intention init
-git intention new "Build a todo CLI in Python with add/list/done commands"
-# ...code, commit (commits are tagged automatically)...
-git intention clarify "store data in ~/.todo.json, not the cwd"   # model-specific, never replayed
-git intention new "Add tags to todos and filter by tag"
-git intention log            # intentions, their commits and clarifications
-git intention tree           # the whole tree and where every run's head is
+git intention -h      # use -h: `git intention --help` makes git look for a man page
 ```
 
-Running `new` with no text opens your editor, the same way `git commit` does.
-`git intention prompt` prints the current prompt so you can paste it.
-
-## With an agent (seamless)
+<details>
+<summary>Install from a local clone (editable, for hacking on it)</summary>
 
 ```sh
-git intention setup claude            # this repo only, nothing committed
-git intention setup claude --global   # every repo (it does nothing where `init` hasn't run)
-git intention setup agents-md         # instructions for Codex and other AGENTS.md readers
+git clone https://github.com/8coolguy/git-intention ~/dev/git-intention
+uv tool install -e ~/dev/git-intention          # or: pipx install -e ~/dev/git-intention
+
+# no uv or pipx? A launcher script also works:
+printf '#!/bin/sh\nPYTHONPATH="$HOME/dev/git-intention" exec python3 -m git_intention "$@"\n' \
+  > ~/.local/bin/git-intention && chmod +x ~/.local/bin/git-intention
+```
+</details>
+
+To upgrade, run `uv tool upgrade git-intention` (or `pipx upgrade git-intention`).
+
+---
+
+## Start a new project with it (5 minutes)
+
+```sh
+mkdir todo && cd todo && git init
+git intention init                 # creates the intentions branch and the commit hook
+git intention setup claude         # optional: let Claude Code file prompts for you
+claude                             # work as usual
 ```
 
-`setup claude` installs:
+From here you just talk to your agent. Each prompt you type is captured, and the
+agent files it before it starts working:
 
-- **A `UserPromptSubmit` hook** that saves each prompt you type to a local inbox
-  and asks the agent to file it.
-- **A `SessionStart` hook** that tells the agent where you are and records the
-  model on the run.
-- **The `git-intention` skill**, which teaches the agent the rules:
+```
+you    > Build a todo CLI in Python with add, list and done commands
+agent  : Filed as intention #1 (3f2a9c1e).  …writes code, commits…
+you    > store the data in ~/.todo.json, not the current directory
+agent  : Filed as a clarification on #1.  …fixes, commits…
+you    > Add tags to todos and filter by tag
+agent  : Filed as intention #2 (b71d04aa).  …
+```
 
-| Your prompt is… | Agent runs |
-|---|---|
-| a new goal any model would need | `git intention new --inbox N --commit` |
-| feedback on *its* output | `git intention clarify --inbox N` |
-| a testable requirement | `git intention spec feature add <slug> --inbox N` |
-| a question or chore | `git intention inbox drop N` |
+Then look at what you have:
 
-Commit tagging is done by a `commit-msg` git hook, so whatever commits (you, an
-agent, an IDE) is tagged with the current intention.
+```sh
+git intention log -p     # intentions on this branch, with prompts, commits and clarifications
+git intention tree       # the whole tree, and where each run is
+```
 
-Agents without hooks can call `git intention capture "<prompt>"` (or the commands
-above) themselves. `git intention inbox` shows anything left unfiled.
-
-## Replay with other models
+Rebuild it with another model and compare:
 
 ```sh
 git intention replay run/sonnet --agent claude --model sonnet
-git intention replay run/codex  --agent codex  --model gpt-5-codex
+git intention replay run/codex  --agent codex
+git intention test --all
 ```
 
-- Each replay makes a new branch at the root's base commit, in a sibling worktree
-  (`../proj--run-sonnet`), so several runs can go at once.
-- It feeds every intention on the path, in order, without clarifications.
-- It commits after each intention.
-- Agents run with `GIT_INTENTION_REPLAY=1`, so their own hooks don't record anything.
+You don't need an agent hook to use any of this. See [By hand](#by-hand).
 
-Other ways to replay:
+---
 
-- **Manual or any other agent:** `git intention replay run/mine --manual`, then
-  `git intention next` in the worktree to show each prompt. `git intention next --print | some-agent`
-  pipes it instead.
-- **Keep good work:** `--from main@#3` starts from main's commit at the end of
-  intention #3 and replays only the rest.
-- **Branch the tree:** `git intention fork alt --at #2` puts a branch at the end of
-  #2. A `new` on it adds a sibling of #3.
-- **Keep going after a replay:** a replayed branch is a normal run. When the queue
-  is empty, `git intention new` on it adds a child to the tree, and branches made
-  from it with plain `git checkout -b` keep their place too.
+## How it fits your workflow
 
-Agents are defined in config, and you can add more:
+### With Claude Code (automatic)
 
 ```sh
-git intention config agents.aider '{"cmd": ["aider", "--yes", "--message", "{prompt}"], "model_args": ["--model", "{model}"]}'
+git intention setup claude            # this repo only
+git intention setup claude --global   # every repo; does nothing in repos without `git intention init`
 ```
+
+This installs three things:
+
+- **A `UserPromptSubmit` hook** that saves each prompt to a local inbox and asks the agent to file it.
+- **A `SessionStart` hook** that tells the agent which intention you're on and records the model on the run.
+- **The `git-intention` skill**, which holds the filing rules:
+
+| Your prompt is… | The agent runs |
+|---|---|
+| a new goal any model would need to rebuild the project | `git intention new --inbox N --commit` |
+| feedback on *its own* output ("that's wrong", "use X instead") | `git intention clarify --inbox N` |
+| a testable requirement every model must meet | `git intention spec feature add <slug> --inbox N` |
+| a question, an explanation request or a git chore | `git intention inbox drop N` |
+
+The rule of thumb the skill uses: *would a different model, replaying the earlier
+prompts, still need this one?* If yes, it's an intention. If not, it's a
+clarification.
+
+Per-repo setup writes `.claude/settings.local.json` and
+`.claude/skills/git-intention/` and adds both to `.git/info/exclude`, so they never
+get into your commits.
+
+### With Codex and other agents
+
+```sh
+git intention setup agents-md     # adds the filing rules to AGENTS.md
+```
+
+Agents without prompt hooks follow those instructions and call `git intention new`
+and `clarify` themselves. You can also wire any agent's own hook to
+`git intention capture "<prompt>"`, which puts the prompt in the inbox.
+
+### By hand
+
+```sh
+git intention new "Build a todo CLI in Python with add/list/done"
+git intention new                 # with no text, opens your editor like `git commit`
+git intention clarify "store data in ~/.todo.json"
+git intention prompt              # print the current prompt, e.g. to paste into a chat UI
+```
+
+### What's automatic and what isn't
+
+- **Commits are always tagged.** A `commit-msg` hook adds `Intention: <id>` for the
+  current intention, whoever commits: you, an agent or your IDE.
+- **Uncommitted work stays with the old intention.** `new` refuses to start while
+  you have uncommitted changes, so they can't be credited to the new intention.
+  `--commit` commits them to the previous one first.
+- **Labelling a run is up to you.** If the model wasn't recorded (as with
+  `claude -p`), run `git intention runs --model opus --agent claude`.
+
+---
+
+## Replay
+
+```sh
+git intention replay run/sonnet --agent claude --model sonnet
+```
+
+1. Creates the branch `run/sonnet` at the root intention's base commit, in a sibling
+   worktree (`../todo--run-sonnet`), so your checkout is untouched and several
+   replays can run at once.
+2. Feeds each intention's prompt, word for word and in order. **Clarifications are
+   never sent.**
+3. Commits after each intention, tagged with it.
+
+The replaying agent runs with `GIT_INTENTION_REPLAY=1`, so its own hooks don't
+record anything.
+
+| You want to… | Command |
+|---|---|
+| Replay with another agent | `--agent codex`. Agents are defined in config; see [Configuration](#configuration). |
+| Drive any agent yourself | `git intention replay run/mine --manual`, then `git intention next` in the worktree for each step |
+| Pipe prompts into a CLI | `git intention next --print \| your-agent` |
+| Keep good work up to #3, redo the rest | `git intention replay run/b --from main@#3 --agent claude` |
+| Replay only up to an intention | `--tip #2` |
+| Check out in place, not a worktree | `--here` |
+| Pick up after the agent failed | `git intention replay --resume` (inside the run) |
+| Stop a replay | `git intention replay --abort` |
+
+**A replayed branch is a normal run.** Once its queue is empty you can keep working
+on it: `git intention new` there adds a child intention, which branches the tree.
+Branches you make from it with plain `git checkout -b` keep their place in the tree.
+
+**Branching the tree on purpose:**
+
+```sh
+git intention fork alt --at #2      # new branch at the end of intention #2
+git intention new "Add priorities instead of due dates"   # sibling of #3
+```
+
+---
 
 ## Specs: feature map and tests
 
+Specs are the yardstick for every run. They're stored on the `intentions` branch, not
+in your code, so a replay can't change them.
+
 ```sh
-git intention spec feature add tags -t "Tags filter todos" --on #2   # applies from intention #2 on
-git intention spec test add tests/test_tags.py --feature tags --move   # stored in the spec, removed from your tree
-git intention spec command "pytest -q {tests}"
-git intention config test_setup "pip install -e ."                     # optional, once per test worktree
+git intention spec feature add tags -t "Todos can be tagged and filtered" --on #2
+git intention spec test add tests/test_tags.py --feature tags --move   # --move: keep it out of this run's code
+git intention spec command "pytest -q {tests}"      # {tests} = the feature's test files
+git intention config test_setup "pip install -e ."  # optional, runs once per test checkout
 
-git intention test --all           # matrix: features × runs at each run's tip
-git intention test --all --each    # ...at the end of every intention
-git intention test run/codex -v    # show output of failures
+git intention test --all            # every finished run, at its tip
+git intention test --all --each     # ...and at the end of every intention
+git intention test run/codex -v     # one run, with output for failures
+git intention spec apply            # write the spec tests into your working tree
 ```
 
-How `test` works:
+```
+feature  main         run/sonnet   run/codex
+add      pass         pass         pass
+tags     pass         fail         pass
+passed   2/2          1/2          2/2
+```
 
-- It checks out the run's commit in a throwaway worktree, copies in the spec files
-  for features whose intention is on that run's path, and runs each feature's command.
-- Specs live on the `intentions` branch, so a replay can't change them.
-- `git intention spec apply` writes them into your working tree so you can work against them.
+For each run, `test` checks out the commit in a temporary worktree, copies in the
+spec files for features that apply there, and runs each feature's command (pass
+means exit code 0). A feature tied to intention #2 only counts at #2 and later on
+that run's path.
 
-## Storage
+> **Open question.** Using the same tests for every model at every intention
+> assumes they all build the same interface. Black-box tests (through the CLI or
+> HTTP surface the prompts name) hold up best. See
+> [docs/OPEN_QUESTIONS.md](docs/OPEN_QUESTIONS.md).
 
-Everything goes on an orphan branch, `intentions`. It's never checked out; git
-plumbing writes to it directly, so it's visible from every branch and worktree.
+---
+
+## Command reference
+
+| Command | What it does |
+|---|---|
+| `init` | Set up the repo: the `intentions` branch, the commit hook, and a base commit if the repo is empty |
+| `status` (or no command) | Current branch, intention, replay queue, inbox |
+| `new [TEXT] [-t TITLE] [--commit] [--inbox N] [--root]` | Add an intention after the current one |
+| `clarify [TEXT] [--on ID] [--inbox N] [--send]` | Attach a clarification. `--send` also passes it to the run's agent. |
+| `edit ID [-t TITLE] [-e]` | Fix an intention's title or prompt (affects future replays) |
+| `prompt [ID]` | Print a raw prompt |
+| `log [BRANCH] [-p]` | A run's intentions with commits and clarifications |
+| `tree [-v]` | The whole tree and every run's head |
+| `show [ID]` | One intention: prompt, runs, clarifications, features |
+| `runs [--model M --agent A --note N]` | List runs, or label the current one |
+| `fork BRANCH [--at ID] [--worktree DIR]` | Branch the tree at the end of an intention |
+| `replay BRANCH [--agent A] [--model M] [--from B@ID] [--tip ID] [--manual] [--here]` | Rebuild the project from the prompts |
+| `replay --resume` / `--abort` | Continue or stop the replay on this branch |
+| `next [--print]` | Move a manual replay to its next intention |
+| `inbox [show\|drop\|clear] [N…]` | Prompts captured by hooks and not yet filed |
+| `capture [TEXT]` | Put a prompt in the inbox (for your own hooks) |
+| `spec [list]` | Show the feature map |
+| `spec feature add\|set\|rm SLUG …` | Manage features |
+| `spec test add\|rm PATH… --feature SLUG [--move]` | Manage spec test files |
+| `spec command CMD [--feature SLUG]` | Default or per-feature test command |
+| `spec apply [SLUG…]` | Write spec files into the working tree |
+| `test [BRANCH…] [--all] [--each] [--at ID] [-v] [--json]` | Run specs against runs |
+| `config [KEY [JSON]]` | Show or set config |
+| `push [REMOTE]` / `pull [REMOTE]` | Sync the `intentions` branch |
+| `setup claude [--global]` / `setup agents-md` | Connect an agent |
+
+You can refer to an intention by an id prefix (`3f2a`), by its position on the
+current branch's path (`#2`), or as `@`, the current intention.
+
+---
+
+## Configuration
+
+Config lives in `config.json` on the `intentions` branch, so it's shared with
+everyone who pulls the branch. Use `git intention config` to see everything.
+
+```sh
+git intention config test_command '"pytest -q {tests}"'
+git intention config test_timeout 900
+
+# add an agent: {prompt} is replaced inline; without it the prompt goes to stdin
+git intention config agents.aider \
+  '{"cmd": ["aider", "--yes", "--message", "{prompt}"], "model_args": ["--model", "{model}"]}'
+```
+
+Built-in agents:
+
+| Agent | Command |
+|---|---|
+| `claude` | `claude -p --dangerously-skip-permissions [--model M]`, prompt on stdin |
+| `codex` | `codex exec --full-auto [-m M] "<prompt>"` |
+
+Both skip permission prompts so a replay can run unattended. It runs in its own
+worktree, but override the command if you want a tighter sandbox.
+
+---
+
+## How it works
+
+Everything is stored on an orphan branch called `intentions`. It is never checked
+out: `git intention` writes to it with git plumbing, so it's visible from every
+branch and worktree and never shows up in your code history.
 
 ```
-intentions/<id>.json                  prompt, title, parent, base commit (roots)
+intentions/<id>.json                  prompt, title, parent, base commit (roots only)
 runs/<branch>.json                    head intention, replay queue, agent, model, fork origin
 clarifications/<intention>/<id>.json  text, branch, model
-specs/features.json                   feature map
+specs/features.json                   the feature map
 specs/files/<path>                    spec test files
 config.json                           test command, agents
 ```
 
-- Sync with `git intention push` and `git intention pull`. A pull merges per file;
-  if the same file changed on both sides, the local copy wins.
-- Local-only state (the inbox and the last test results) lives in `.git/intention/`.
+- **Linking commits:** commits are linked to intentions only by their
+  `Intention: <id>` trailer, so `git log` alone can rebuild the mapping.
+- **Where an intention ends:** on a branch, an intention ends at the last
+  first-parent commit tagged with it or an earlier intention on the path.
+- **Sharing:** `git intention push` and `pull` sync the data. A pull fast-forwards
+  when it can. Otherwise it merges file by file, and when both sides changed the
+  same file, your local copy wins and is reported.
+- **Local-only state:** the inbox and the last test results are kept in
+  `.git/intention/`.
+
+More detail and the reasoning behind the choices: [docs/DESIGN.md](docs/DESIGN.md).
+
+---
+
+## Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| `git: 'intention' is not a git command` | `git-intention` isn't on your PATH. Check `which git-intention`; for uv, run `uv tool update-shell`. |
+| `git intention --help` says "No manual entry" | Use `git intention -h`. |
+| Commits aren't tagged | Run `git intention init` again; it reinstalls the hook. An existing `commit-msg` hook is kept and chained. Commits made with `--no-verify` skip hooks. |
+| `new` says there are uncommitted changes | Commit them, or use `new --commit` to commit them to the previous intention. |
+| The agent didn't file a prompt | Check `git intention inbox`, then file it yourself: `git intention new --inbox N`. |
+| A replay stopped partway | `cd` into its worktree, fix things, then run `git intention replay --resume`. |
+| Pushing the data | `git intention push`. Your code branches are pushed separately, as usual. |
+
+## Limitations
+
+- **Linear first-parent history.** Commits merged in from other branches are
+  attributed by their own trailers.
+- **Tests are shell commands.** Pass or fail is the exit code. There's no
+  LLM-judged scoring yet.
+- **No automatic model recording in Claude's `-p` mode.** Label the run with
+  `git intention runs --model`.
+- **Tested on Linux.** macOS should work. Windows is untested.
 
 ## Development
 
 ```sh
-python3 -m unittest discover -s tests -v
+git clone https://github.com/8coolguy/git-intention && cd git-intention
+python3 -m unittest discover -s tests -v     # end-to-end tests against temporary repos
 ```
 
-There are no runtime dependencies (Python ≥ 3.10, git ≥ 2.31). See
-[docs/DESIGN.md](docs/DESIGN.md) and [docs/OPEN_QUESTIONS.md](docs/OPEN_QUESTIONS.md).
+The code is in `git_intention/`:
+
+- `store.py`: plumbing reads and writes
+- `core.py`: intentions, runs, replay, specs
+- `hooks.py`: git and agent hooks, setup
+- `cli.py`: the command line
+- `assets/`: the agent skill and AGENTS.md snippet
+
+## License
+
+MIT. See [LICENSE](LICENSE).
