@@ -251,6 +251,51 @@ class Flow(unittest.TestCase):
         self.assertIn("beta: from clone", tree)
         self.assertIn("gamma: from origin", tree)
 
+    def test_existing_project_adopts_history_with_base(self):
+        # a project that existed before git-intention: base commit + two more
+        self.work("readme")
+        first = self.sh("git rev-parse HEAD").strip()
+        self.work("app")
+        self.work("lib")
+        p = self.gi("new", "--base", "nope", "x", check=False)
+        self.assertIn("unknown commit", p.stderr)
+        out = self.gi("new", "--base", first, "app: build the app and lib").stdout
+        root = out.split()[4]
+        self.assertIn("adopted 2 existing commit(s)", out)
+        self.work("extra")  # new work is tagged as usual
+        log = self.gi("log").stdout
+        self.assertIn("add app  (adopted)", log)
+        self.assertIn("add lib  (adopted)", log)
+        self.assertNotIn("untagged", log)
+        # replay starts at the old commit, so the agent rebuilds app/lib from the prompt
+        self.gi("replay", "run/re", "--agent", "fake")
+        wt = self.repo + "--run-re"
+        self.assertTrue(os.path.exists(os.path.join(wt, "readme.txt")))
+        self.assertFalse(os.path.exists(os.path.join(wt, "lib.txt")))
+        with open(os.path.join(wt, "app.txt")) as fh:
+            self.assertIn("build the app", fh.read())
+        # --from keeps the adopted work
+        self.gi("replay", "run/keep", "--from", "master@#1", "--manual")
+        self.assertTrue(os.path.exists(self.repo + "--run-keep/lib.txt"))
+        self.assertIn(root, self.gi("show", "#1").stdout)
+
+    def test_base_must_be_an_ancestor(self):
+        self.work("one")
+        self.sh("git checkout -q -b side && echo s > s.txt && git add -A && git commit -qm side && git checkout -q -")
+        p = self.gi("new", "--base", "side", "x", check=False)
+        self.assertIn("not an ancestor", p.stderr)
+
+    def test_deleting_the_branch_turns_everything_off(self):
+        self.gi("setup", "claude")
+        self.new("alpha: make alpha")
+        self.sh("git branch -D intentions")
+        self.work("after")
+        self.assertEqual(self.trailers()[:1], [])  # newest commit is untagged
+        out = self.gi("hook", "claude-prompt",
+                      input=json.dumps({"prompt": "hello", "cwd": self.repo})).stdout
+        self.assertEqual(out, "")
+        self.assertIn("not set up", self.gi("status").stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

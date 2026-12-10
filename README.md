@@ -104,6 +104,68 @@ git intention test --all
 
 You don't need an agent hook to use any of this. See [By hand](#by-hand).
 
+## Add it to an existing project
+
+Nothing changes in a repo until you run `git intention init` there, and your
+existing history is never rewritten.
+
+```sh
+cd my-existing-project
+git intention init
+```
+
+From there you have two choices.
+
+**Start recording from now** (the simplest). Your next prompt becomes intention #1.
+Replays start at the current commit, so every model begins from your existing code,
+which works well for comparing models on new features.
+
+```sh
+git intention new "Add CSV export to the reports page"
+```
+
+**Make the existing code replayable.** Write a prompt that describes what the
+existing code does, and anchor it to an earlier commit with `--base`:
+
+```sh
+git intention new --base $(git rev-list --max-parents=0 HEAD) \
+  "A Flask app that tracks reading lists: users, books, shelves, and a JSON API for each"
+```
+
+- Replays of this intention start at that commit, here your very first one, and
+  the model has to rebuild the rest from your description.
+- The commits between the base and HEAD can't get trailers without rewriting
+  history, so they are **adopted** as intention #1's work.
+  - `log` marks them `(adopted)`.
+  - `replay --from main@#1` and `test` treat them as #1's result.
+- `--base` must be an ancestor of HEAD, and it implies `--root`.
+
+> **Uses husky or pre-commit?** `init` keeps your existing `commit-msg` hook and
+> runs it first. If a tool later regenerates its hooks (for example, husky on
+> `npm install`), run `git intention init` again to reinstall tagging.
+
+## Remove it from a project
+
+Stop using it, and git behaves exactly as before. To clean up completely:
+
+```sh
+git branch -D intentions                 # all data; every hook does nothing without it
+git push origin --delete intentions      # if you pushed it
+rm .git/hooks/commit-msg                 # optional; if you had your own hook first, see below
+rm -rf .claude/skills/git-intention      # optional, only if you ran `setup claude`
+```
+
+Deleting the branch is the step that matters:
+
+- Without it, the commit hook stops tagging and the Claude hooks stop capturing,
+  even if you leave them installed.
+- What's left is harmless: a small hook script, and the hook entries in
+  `.claude/settings.local.json`, which you can delete.
+- `Intention:` trailers already in your commits stay. They're plain text, and git
+  and other tools ignore them.
+- If you had your own `commit-msg` hook before `init`, it was renamed to
+  `commit-msg.pre-intention`. Rename it back instead of deleting.
+
 ---
 
 ## How it fits your workflow
@@ -247,9 +309,10 @@ that run's path.
 
 | Command | What it does |
 |---|---|
-| `init` | Set up the repo: the `intentions` branch, the commit hook, and a base commit if the repo is empty |
+| `init` | Set up the repo: the `intentions` branch, the commit hook, and a base commit if the repo is empty. Safe to run again. |
 | `status` (or no command) | Current branch, intention, replay queue, inbox |
 | `new [TEXT] [-t TITLE] [--commit] [--inbox N] [--root]` | Add an intention after the current one |
+| `new --base COMMIT [TEXT]` | Start a new tree whose replays begin at an earlier commit, adopting the commits since |
 | `clarify [TEXT] [--on ID] [--inbox N] [--send]` | Attach a clarification. `--send` also passes it to the run's agent. |
 | `edit ID [-t TITLE] [-e]` | Fix an intention's title or prompt (affects future replays) |
 | `prompt [ID]` | Print a raw prompt |
@@ -311,7 +374,7 @@ out: `git intention` writes to it with git plumbing, so it's visible from every
 branch and worktree and never shows up in your code history.
 
 ```
-intentions/<id>.json                  prompt, title, parent, base commit (roots only)
+intentions/<id>.json                  prompt, title, parent; roots also: base commit, adopted commit
 runs/<branch>.json                    head intention, replay queue, agent, model, fork origin
 clarifications/<intention>/<id>.json  text, branch, model
 specs/features.json                   the feature map

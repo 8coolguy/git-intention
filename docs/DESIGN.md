@@ -20,6 +20,12 @@
 - Branches without a run record (made with plain git) get one inferred from the
   newest `Intention:` trailer in their first-parent history.
 - A root intention records `base`, the commit to replay from.
+- `new --base C` creates a root whose base is an earlier commit. It also records
+  `adopted` (HEAD at that moment).
+  - Commits in `base..adopted` have no trailers. History is never rewritten, so
+    `path_commits` attributes them to the root instead.
+  - Because of that, `boundary`, `--from` and `test` treat the existing work as the
+    root intention's result.
 
 ## Commits ↔ intentions
 - The `commit-msg` hook adds `Intention: <head>` to every commit. It runs

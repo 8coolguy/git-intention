@@ -235,6 +235,19 @@ class Repo:
                            "intention": ids[-1] if ids else None})
         return result
 
+    def path_commits(self, branch: str, path: list[str]) -> list[dict]:
+        """Commits on `branch` since the path's base, with adopted commits attributed to the root."""
+        base = self.base_of(path)
+        commits = self.commits(branch, base)
+        adopted = self.intention(path[0]).get("adopted") if path else None
+        if adopted:
+            rng = f"{base}..{adopted}" if base else adopted
+            owned = set(git("rev-list", rng, cwd=self.root, check=False).split())
+            for c in commits:
+                if c["intention"] is None and c["sha"] in owned:
+                    c["intention"], c["adopted"] = path[0], True
+        return commits
+
     def base_of(self, path: list[str]) -> str | None:
         return self.intention(path[0]).get("base") if path else None
 
@@ -247,9 +260,8 @@ class Repo:
         if iid not in path:
             raise IntentionError(f"intention {iid} is not on the path of {branch}")
         upto = set(path[: path.index(iid) + 1])
-        base = self.base_of(path)
-        end = base
-        for c in self.commits(branch, base):
+        end = self.base_of(path)
+        for c in self.path_commits(branch, path):
             if c["intention"] in upto:
                 end = c["sha"]
         if iid == run["head"] and not run.get("queue"):
@@ -269,7 +281,14 @@ class Repo:
 
     # ======================================================= adding records
     def add_intention(self, prompt: str, title: str | None = None, root: bool = False,
-                      source: str = "user", commit_leftovers: bool = False) -> dict:
+                      source: str = "user", commit_leftovers: bool = False,
+                      base: str | None = None) -> dict:
+        """Append an intention after the run's head, or start a new tree (root).
+
+        `base` makes a root whose replays start at that earlier commit. Existing commits
+        between `base` and HEAD are adopted by the root, since they can't get trailers
+        without rewriting history.
+        """
         self.require_init()
         prompt = prompt.strip()
         if not prompt:
@@ -279,6 +298,14 @@ class Repo:
             raise IntentionError(
                 f"a replay is in progress on {run['branch']} ({len(run['queue'])} intentions left). "
                 "Continue it with `git intention next`, or stop it with `git intention replay --abort`.")
+        base_sha = None
+        if base:
+            root = True
+            base_sha = rev_parse(f"{base}^{{commit}}", self.root)
+            if not base_sha:
+                raise IntentionError(f"unknown commit {base}")
+            if not git_ok("merge-base", "--is-ancestor", base_sha, "HEAD", cwd=self.root):
+                raise IntentionError(f"{base} is not an ancestor of HEAD")
         parent = None if root else run["head"]
         if parent and is_dirty(self.root):
             if not commit_leftovers:
@@ -291,7 +318,10 @@ class Repo:
                "created": now(), "author": user_name(self.root), "source": source,
                "branch": run["branch"]}
         if parent is None:
-            rec["base"] = rev_parse("HEAD", self.root)
+            head_sha = rev_parse("HEAD", self.root)
+            rec["base"] = base_sha or head_sha
+            if rec["base"] != head_sha:
+                rec["adopted"] = head_sha
         run["head"] = iid
         self.write({f"intentions/{iid}.json": rec, **self.save_run_changes(run)},
                    f"intention {iid}: {rec['title']}")

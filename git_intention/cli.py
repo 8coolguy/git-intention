@@ -88,6 +88,9 @@ def cmd_init(repo: Repo, a):
         print(f"✓ {note}")
     hint("record your first goal with `git intention new \"...\"`, or let your agent do it: "
          "`git intention setup claude`")
+    if int(git("rev-list", "--count", "HEAD", cwd=repo.root).strip() or 0) > 1:
+        hint("existing project? `git intention new --base <commit> \"<what the code does>\"` lets "
+             "replays rebuild it from that commit; the commits since are adopted as intention #1")
 
 
 def cmd_status(repo: Repo, a):
@@ -113,14 +116,17 @@ def cmd_new(repo: Repo, a):
                            "Lines starting with # are ignored.")
     rec = repo.add_intention(prompt, title=a.title, root=a.root,
                              source=a.source or ("agent" if item else "user"),
-                             commit_leftovers=a.commit)
+                             commit_leftovers=a.commit, base=a.base)
     if item:
         repo.take_inbox(a.inbox)
     print(f"✓ new intention {label(repo, rec['id'])}")
     if rec.get("parent"):
         print(dim(f"  after {rec['parent']} on {rec['branch']}"))
     else:
-        print(dim(f"  root, based on commit {rec['base'][:10]}"))
+        print(dim(f"  root: replays start at commit {rec['base'][:10]}"))
+        if rec.get("adopted"):
+            n = len(git("rev-list", f"{rec['base']}..{rec['adopted']}", cwd=repo.root).split())
+            print(dim(f"  adopted {n} existing commit(s) after it as this intention's work"))
     hint("commits on this branch are now tagged with this intention")
 
 
@@ -174,7 +180,7 @@ def cmd_log(repo: Repo, a):
     for cl in repo.clarifications():
         if cl["branch"] == branch:
             clar.setdefault(cl["intention"], []).append(cl)
-    commits = repo.commits(branch, repo.base_of(path))
+    commits = repo.path_commits(branch, path)
     by = {}
     for cm in commits:
         by.setdefault(cm["intention"], []).append(cm)
@@ -190,7 +196,8 @@ def cmd_log(repo: Repo, a):
             for ln in repo.intention(iid)["prompt"].splitlines():
                 print(dim(f"    │ {ln}"))
         for cm in by.get(iid, []):
-            print(f"    {cyan(cm['short'])} {cm['subject']}")
+            tag = dim("  (adopted)") if cm.get("adopted") else ""
+            print(f"    {cyan(cm['short'])} {cm['subject']}{tag}")
         for cl in clar.get(iid, []):
             print(f"    {yellow('↳ clarified:')} {cl['text'].splitlines()[0]}")
     other = [cm for cm in commits if cm["intention"] not in path]
@@ -247,6 +254,9 @@ def cmd_show(repo: Repo, a):
     it = repo.intention(iid)
     print_prompt(repo, it)
     print(dim(f"created {it['created']} by {it.get('author')} ({it.get('source')}) on {it.get('branch')}"))
+    if it.get("base"):
+        adopted = f", adopted work up to {it['adopted'][:10]}" if it.get("adopted") else ""
+        print(dim(f"replays start at {it['base'][:10]}{adopted}"))
     if it.get("parent"):
         print(f"parent:   {label(repo, it['parent'])}")
     for k in repo.children(iid):
@@ -578,6 +588,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("-e", "--edit", action="store_true", help="open the editor")
     s.add_argument("--inbox", type=int, metavar="N", help="use captured inbox prompt N")
     s.add_argument("--root", action="store_true", help="start a new tree instead of following the current intention")
+    s.add_argument("--base", metavar="COMMIT",
+                   help="start a new tree whose replays begin at this earlier commit; commits after it "
+                        "are adopted as this intention's work (implies --root)")
     s.add_argument("--commit", action="store_true", help="commit leftover changes to the previous intention first")
     s.add_argument("--source", help=argparse.SUPPRESS)
 
