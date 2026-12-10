@@ -806,7 +806,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--global", dest="global_", action="store_true",
                    help="install for every repo (~/.claude) instead of this one")
 
-    s = sub.add_parser("hook", help=argparse.SUPPRESS)
+    sub.metavar = "{" + ",".join(c for c in sub.choices) + "}"  # before `hook`: keep it unlisted
+    s = sub.add_parser("hook")
     s.add_argument("name", choices=["commit-msg", "post-merge", "claude-prompt", "claude-session",
                                     "claude-stop"])
     s.add_argument("args", nargs="*")
