@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import json
 import os
+import re
 import secrets
 import shlex
 import shutil
@@ -18,7 +19,11 @@ from .gitutil import (GitError, common_dir, current_branch, git, git_ok, is_dirt
 from .store import Store
 
 TRAILER = "Intention"
+CLAR_TRAILER = "Clarification"
 REPLAY_ENV = "GIT_INTENTION_REPLAY"
+# trailer lines, also found inside squash-merge bodies
+REF_LINE = re.compile(r"^[ \t*-]*(Intention|Clarification):[ \t]*([0-9a-f]{6,40})[ \t]*$",
+                      re.M | re.I)
 
 DEFAULT_CONFIG = {
     "test_command": None,      # e.g. "pytest -q {tests}"; {tests} = the feature's spec files
@@ -60,6 +65,14 @@ def title_of(text: str) -> str:
 
 def run_file(branch: str) -> str:
     return f"runs/{quote(branch, safe='')}.json"
+
+
+def scan_refs(text: str) -> tuple[list[str], list[str]]:
+    """Intention and clarification ids mentioned on trailer-style lines."""
+    ints, clars = [], []
+    for key, value in REF_LINE.findall(text):
+        (ints if key.lower() == "intention" else clars).append(value.lower())
+    return ints, clars
 
 
 class Repo:
@@ -136,19 +149,51 @@ class Repo:
         except KeyError:
             raise IntentionError(f"unknown intention {iid}") from None
 
+    def parents(self, iid: str) -> list[str]:
+        it = self.intention(iid)
+        return ([it["parent"]] if it.get("parent") else []) + list(it.get("merged", []))
+
+    def is_merge(self, iid: str) -> bool:
+        return self.intention(iid).get("kind") == "merge"
+
     def path_to(self, iid: str | None) -> list[str]:
-        path, seen = [], set()
-        while iid:
-            if iid in seen:
+        """Every intention `iid` builds on, in replay order, ending with `iid`.
+
+        A merge node's first parent's ancestry comes first, then whatever the merged
+        parents add, so siblings merged into one branch replay in merge order.
+        """
+        if not iid:
+            return []
+        order, done, active, stack = [], set(), set(), [(iid, False)]
+        while stack:
+            x, expanded = stack.pop()
+            if expanded:
+                active.discard(x)
+                if x not in done:
+                    done.add(x)
+                    order.append(x)
+                continue
+            if x in done:
+                continue
+            if x in active:
                 raise IntentionError("cycle in intention tree")
-            seen.add(iid)
-            path.append(iid)
-            iid = self.intention(iid).get("parent")
-        return path[::-1]
+            active.add(x)
+            stack.append((x, True))
+            stack.extend((p, False) for p in reversed(self.parents(x)) if p not in done)
+        return order
 
     def children(self, iid: str | None) -> list[dict]:
         kids = [i for i in self.intentions().values() if i.get("parent") == iid]
         return sorted(kids, key=lambda i: i["created"])
+
+    def run_path(self, run: dict | None) -> list[str]:
+        """The intentions a run has reached, in order (mid-replay: the ones done so far)."""
+        if not run:
+            return []
+        if run.get("queue") and run.get("replay_of"):
+            full = self.path_to(run["replay_of"])
+            return full[: len(full) - len(run["queue"])]
+        return self.path_to(run.get("head"))
 
     def resolve(self, ref: str | None, branch: str | None = None) -> str | None:
         """Resolve `@` (current head), `#N` (Nth intention on the run's path) or an id prefix."""
@@ -162,7 +207,7 @@ class Repo:
         if ref in ("@", "HEAD"):
             return run["head"]
         if ref.startswith("#"):
-            path = self.path_to(run["head"]) + list(run.get("queue", []))
+            path = self.run_path(run) + list(run.get("queue", []))
             try:
                 n = int(ref[1:])
                 if n < 1:
@@ -220,32 +265,94 @@ class Repo:
                     return value
         return None
 
-    def commits(self, branch: str, base: str | None) -> list[dict]:
-        fmt = f"--format=%H%x1f%h%x1f%s%x1f%(trailers:key={TRAILER},valueonly,separator=%x2C)%x1e"
-        rng = f"{base}..{branch}" if base else branch
-        out = git("log", "--first-parent", "--reverse", fmt, rng, cwd=self.root, check=False)
+    def _bodies(self, rng: str, *opts: str) -> list[tuple[str, str, str, list[str], str]]:
+        fmt = "--format=%H%x1f%h%x1f%s%x1f%P%x1f%B%x1e"
+        out = git("log", *opts, fmt, rng, cwd=self.root, check=False)
         result = []
         for rec in out.split("\x1e"):
             rec = rec.strip("\n")
-            if not rec:
-                continue
-            sha, short, subject, trailer = (rec.split("\x1f") + [""] * 4)[:4]
-            ids = [t.strip() for t in trailer.split(",") if t.strip()]
-            result.append({"sha": sha, "short": short, "subject": subject,
-                           "intention": ids[-1] if ids else None})
+            if rec:
+                sha, short, subject, parents, body = (rec.split("\x1f") + [""] * 5)[:5]
+                result.append((sha, short, subject, parents.split(), body))
         return result
 
-    def path_commits(self, branch: str, path: list[str]) -> list[dict]:
-        """Commits on `branch` since the path's base, with adopted commits attributed to the root."""
+    def _adoptions(self) -> tuple[dict, dict]:
+        """Commits attached to intentions/clarifications after the fact (--commits, --pr)."""
+        ints, clars = {}, {}
+        for it in self.intentions().values():
+            for sha in it.get("commits", []):
+                ints.setdefault(sha, []).append(it["id"])
+        for cl in self.clarifications():
+            for sha in cl.get("commits", []):
+                clars.setdefault(sha, []).append(cl["id"])
+        return ints, clars
+
+    def commits(self, branch: str, base: str | None) -> list[dict]:
+        """First-parent commits with the intention/clarification ids they carry.
+
+        A merge commit carries the ids of everything it brings in, and a squash
+        commit the ids written in its body, so all three GitHub merge methods count.
+        """
+        rng = f"{base}..{branch}" if base else branch
+        adopt_i, adopt_c = self._adoptions()
+        result = []
+        for sha, short, subject, parents, body in self._bodies(rng, "--first-parent", "--reverse"):
+            ints, clars = scan_refs(body)
+            shas = [sha]
+            if len(parents) > 1:
+                for s2, _, _, _, b2 in self._bodies(f"{parents[0]}..{sha}"):
+                    if s2 != sha:
+                        shas.append(s2)
+                        i2, c2 = scan_refs(b2)
+                        ints += i2
+                        clars += c2
+            for s in shas:
+                ints += adopt_i.get(s, [])
+                clars += adopt_c.get(s, [])
+            result.append({"sha": sha, "short": short, "subject": subject, "merge": len(parents) > 1,
+                           "intentions": ints, "clarifications": clars,
+                           "intention": ints[-1] if ints else None})
+        return result
+
+    def attribute(self, branch: str, path: list[str], run: dict | None = None) -> list[dict]:
+        """Place every commit since the path's base into the span of one intention.
+
+        A span starts when its intention starts (its first tagged commit, or the commit
+        it was created on) and runs until the next one starts. Untagged commits and
+        clarifications belong to the span they land in; a clarification of an earlier
+        intention is shown under that intention but never moves where it ended.
+        """
+        if not path:
+            return []
         base = self.base_of(path)
-        commits = self.commits(branch, base)
-        adopted = self.intention(path[0]).get("adopted") if path else None
-        if adopted:
-            rng = f"{base}..{adopted}" if base else adopted
+        index = {iid: k for k, iid in enumerate(path)}
+        clar = {c["id"]: c for c in self.clarifications()}
+        root = self.intention(path[0])
+        owned = set()
+        if root.get("adopted"):
+            rng = f"{base}..{root['adopted']}" if base else root["adopted"]
             owned = set(git("rev-list", rng, cwd=self.root, check=False).split())
-            for c in commits:
-                if c["intention"] is None and c["sha"] in owned:
-                    c["intention"], c["adopted"] = path[0], True
+        markers: dict[str, int] = {}
+        for iid, sha in (run or {}).get("starts", {}).items():
+            if iid in index:
+                markers[sha] = max(markers.get(sha, 0), index[iid])
+        current = markers.get(base, 0) if base else 0
+        commits = self.commits(branch, base)
+        for c in commits:
+            hits = [index[i] for i in c["intentions"] if i in index]
+            clars = [x for x in c["clarifications"] if x in clar and clar[x]["intention"] in index]
+            kind, owner = None, None
+            if hits:
+                current = max(current, max(hits))
+                kind, owner = "intention", path[max(hits)]
+            elif clars:
+                kind, owner = "clarification", clar[clars[-1]]["intention"]
+                c["clarification"] = clars[-1]
+            elif c["sha"] in owned:
+                kind, owner = "adopted", path[0]
+            c.update(span=current, kind=kind, owner=owner or path[current],
+                     late=kind == "clarification" and index[owner] < current)
+            current = max(current, markers.get(c["sha"], 0))
         return commits
 
     def base_of(self, path: list[str]) -> str | None:
@@ -254,49 +361,58 @@ class Repo:
     def boundary(self, branch: str, iid: str) -> str:
         """Commit on `branch` where the work for intention `iid` ends."""
         run = self.get_run(branch)
-        if not run or not run.get("head"):
+        path = self.run_path(run)
+        if not path:
             raise IntentionError(f"branch {branch} has no intentions")
-        path = self.path_to(run["head"])
         if iid not in path:
             raise IntentionError(f"intention {iid} is not on the path of {branch}")
-        upto = set(path[: path.index(iid) + 1])
+        k = path.index(iid)
+        if k == len(path) - 1:
+            return rev_parse(branch, self.root)
         end = self.base_of(path)
-        for c in self.path_commits(branch, path):
-            if c["intention"] in upto:
-                end = c["sha"]
-        if iid == run["head"] and not run.get("queue"):
-            end = rev_parse(branch, self.root)
+        for c in self.attribute(branch, path, run):
+            if c["span"] > k:
+                break
+            end = c["sha"]
         if not end:
             raise IntentionError(f"cannot find a commit for {iid} on {branch}")
         return end
 
-    def commit_work(self, iid: str, message: str | None = None, cwd: str | None = None) -> bool:
+    def commit_work(self, iid: str, message: str | None = None, cwd: str | None = None,
+                    key: str = TRAILER) -> bool:
+        """Commit everything with an explicit trailer (`key: iid`)."""
         cwd = cwd or self.root
         if not is_dirty(cwd):
             return False
         git("add", "-A", cwd=cwd)
-        msg = message or f"{self.intention(iid)['title']}"
-        git("commit", "-q", "--no-verify", "-m", f"{msg}\n\n{TRAILER}: {iid}", cwd=cwd)
+        if message is None:
+            message = self.intention(iid)["title"] if key == TRAILER else "clarification"
+        git("commit", "-q", "--no-verify", "-m", f"{message}\n\n{key}: {iid}", cwd=cwd)
         return True
 
     # ======================================================= adding records
     def add_intention(self, prompt: str, title: str | None = None, root: bool = False,
                       source: str = "user", commit_leftovers: bool = False,
-                      base: str | None = None) -> dict:
+                      base: str | None = None, commits: list[str] | None = None,
+                      pr: int | None = None, session: str | None = None) -> dict:
         """Append an intention after the run's head, or start a new tree (root).
+
+        The new intention is *open*: commits on this branch are tagged with it until the
+        agent's turn ends, `git intention done`, or the next `new`/`clarify`.
 
         `base` makes a root whose replays start at that earlier commit. Existing commits
         between `base` and HEAD are adopted by the root, since they can't get trailers
-        without rewriting history.
+        without rewriting history. `commits` attaches existing commits (a merged pull
+        request, say) instead; that intention's work is already done, so it isn't opened.
         """
         self.require_init()
         prompt = prompt.strip()
         if not prompt:
             raise IntentionError("empty prompt")
         run = self.current_run()
-        if run.get("queue"):
+        if run.get("queue") or run.get("replaying"):
             raise IntentionError(
-                f"a replay is in progress on {run['branch']} ({len(run['queue'])} intentions left). "
+                f"a replay is in progress on {run['branch']} ({len(run.get('queue', []))} intentions left). "
                 "Continue it with `git intention next`, or stop it with `git intention replay --abort`.")
         base_sha = None
         if base:
@@ -307,25 +423,43 @@ class Repo:
             if not git_ok("merge-base", "--is-ancestor", base_sha, "HEAD", cwd=self.root):
                 raise IntentionError(f"{base} is not an ancestor of HEAD")
         parent = None if root else run["head"]
-        if parent and is_dirty(self.root):
+        if parent and not commits and is_dirty(self.root):
             if not commit_leftovers:
                 raise IntentionError(
-                    "there are uncommitted changes that belong to the current intention "
-                    f"({parent}). Commit them first, or pass --commit to commit them for you.")
-            self.commit_work(parent)
+                    "there are uncommitted changes that belong to the current work. Commit them "
+                    "first, or pass --commit to commit them for you.")
+            self._commit_open(run["branch"], parent)
+        self.close(run["branch"])
         iid = new_id()
         rec = {"id": iid, "parent": parent, "title": title or title_of(prompt), "prompt": prompt,
                "created": now(), "author": user_name(self.root), "source": source,
                "branch": run["branch"]}
+        if commits:
+            rec["commits"] = commits
+        if pr:
+            rec["pr"] = pr
+        head_sha = rev_parse("HEAD", self.root)
         if parent is None:
-            head_sha = rev_parse("HEAD", self.root)
             rec["base"] = base_sha or head_sha
             if rec["base"] != head_sha:
                 rec["adopted"] = head_sha
         run["head"] = iid
+        run.setdefault("starts", {})[iid] = head_sha
         self.write({f"intentions/{iid}.json": rec, **self.save_run_changes(run)},
                    f"intention {iid}: {rec['title']}")
+        if not commits:
+            self.set_open("intention", iid, iid, run["branch"], session)
         return rec
+
+    def _commit_open(self, branch: str, fallback: str | None):
+        """Commit leftovers to whatever is open (or `fallback`, an intention)."""
+        item = self.open_item(branch)
+        if item:
+            key = TRAILER if item["kind"] == "intention" else CLAR_TRAILER
+            self.commit_work(item["id"], key=key,
+                             message=None if key == TRAILER else "clarification: leftovers")
+        elif fallback:
+            self.commit_work(fallback)
 
     def edit_intention(self, iid: str, prompt: str | None = None, title: str | None = None):
         rec = dict(self.intention(iid))
@@ -341,20 +475,37 @@ class Repo:
         recs = self.store.json_dir(f"clarifications/{iid}/" if iid else "clarifications/")
         return sorted(recs, key=lambda c: c["created"])
 
-    def add_clarification(self, text: str, on: str = "@") -> dict:
+    def clarification(self, cid: str) -> dict:
+        for c in self.clarifications():
+            if c["id"] == cid:
+                return c
+        raise IntentionError(f"unknown clarification {cid}")
+
+    def add_clarification(self, text: str, on: str = "@", commits: list[str] | None = None,
+                          pr: int | None = None, session: str | None = None) -> dict:
+        """Attach a clarification and open it: commits are tagged `Clarification: <id>`."""
         self.require_init()
         run = self.current_run()
         iid = self.resolve(on)
         if not iid:
             raise IntentionError("there is no current intention to clarify; add one with `git intention new`")
+        if self.is_merge(iid):
+            raise IntentionError(f"{iid} is a merge; clarify one of the intentions it merges")
         cid = new_id()
         rec = {"id": cid, "intention": iid, "branch": run["branch"], "model": run.get("model"),
                "agent": run.get("agent"), "text": text.strip(), "created": now(),
                "author": user_name(self.root)}
+        if commits:
+            rec["commits"] = commits
+        if pr:
+            rec["pr"] = pr
         changes = {f"clarifications/{iid}/{cid}.json": rec}
         if run.get("inferred") or not self.store.read(run_file(run["branch"])):
             changes.update(self.save_run_changes(run))
         self.write(changes, f"clarify {iid} on {run['branch']}")
+        if not commits:
+            self.close(run["branch"])
+            self.set_open("clarification", cid, iid, run["branch"], session)
         return rec
 
     def set_run(self, **fields) -> dict:
@@ -362,6 +513,222 @@ class Repo:
         run.update({k: v for k, v in fields.items() if v is not None})
         self.write(self.save_run_changes(run), f"run {run['branch']}: update")
         return run
+
+    # ============================================================ open / close
+    # Which intention or clarification new commits belong to. Local to this clone
+    # (.git/intention/state.json): it changes every agent turn and means nothing elsewhere.
+    def _state_file(self) -> str:
+        return os.path.join(self.local, "state.json")
+
+    def _state(self) -> dict:
+        try:
+            with open(self._state_file()) as fh:
+                st = json.load(fh)
+        except (FileNotFoundError, json.JSONDecodeError):
+            st = {}
+        for key in ("open", "last", "seen"):
+            st.setdefault(key, {})
+        return st
+
+    def _save_state(self, st: dict):
+        os.makedirs(self.local, exist_ok=True)
+        tmp = self._state_file() + f".{os.getpid()}.tmp"
+        with open(tmp, "w") as fh:
+            json.dump(st, fh, indent=2)
+        os.replace(tmp, self._state_file())
+
+    def _branch(self, branch: str | None) -> str | None:
+        return branch or current_branch(self.root)
+
+    def open_item(self, branch: str | None = None) -> dict | None:
+        branch = self._branch(branch)
+        return self._state()["open"].get(branch) if branch else None
+
+    def set_open(self, kind: str, xid: str, iid: str, branch: str | None = None,
+                 session: str | None = None):
+        branch = self._branch(branch)
+        if not branch:
+            return
+        st = self._state()
+        st["open"][branch] = {"kind": kind, "id": xid, "intention": iid, "session": session,
+                              "opened": now()}
+        self._save_state(st)
+
+    def close(self, branch: str | None = None, session: str | None = None) -> dict | None:
+        """Stop tagging commits. With `session`, only close what that agent session opened."""
+        branch = self._branch(branch)
+        st = self._state()
+        item = st["open"].get(branch) if branch else None
+        if not item or (session is not None and item.get("session") != session):
+            return None
+        st["last"][branch] = st["open"].pop(branch)
+        self._save_state(st)
+        return item
+
+    def reopen(self, branch: str | None = None, session: str | None = None) -> dict:
+        branch = self._branch(branch)
+        st = self._state()
+        if branch in st["open"]:
+            item = st["open"][branch]
+        else:
+            item = st["last"].get(branch)
+            if not item:
+                raise IntentionError("nothing to reopen on this branch")
+        item = {**item, "session": session, "opened": now()}
+        st["open"][branch] = item
+        self._save_state(st)
+        return item
+
+    # ========================================================= adopting work
+    def rev_range(self, spec: str) -> list[str]:
+        """Commits in `A..B` (or the single commit `A`), oldest first; must be on HEAD."""
+        try:
+            if ".." in spec:
+                shas = git("rev-list", "--reverse", spec, cwd=self.root).split()
+            else:
+                shas = [git("rev-parse", "--verify", f"{spec}^{{commit}}", cwd=self.root).strip()]
+        except GitError:
+            raise IntentionError(f"not a commit or range: {spec}") from None
+        if not shas:
+            raise IntentionError(f"{spec} contains no commits")
+        if not git_ok("merge-base", "--is-ancestor", shas[-1], "HEAD", cwd=self.root):
+            raise IntentionError(f"{spec} is not part of the checked-out branch")
+        return shas
+
+    def pr_info(self, number: int) -> dict:
+        fields = "number,title,body,state,mergeCommit,commits,baseRefName"
+        try:
+            p = subprocess.run(["gh", "pr", "view", str(number), "--json", fields],
+                               cwd=self.root, capture_output=True, text=True)
+        except FileNotFoundError:
+            raise IntentionError("--pr needs the GitHub CLI (gh). Without it, use --commits A..B") from None
+        if p.returncode:
+            raise IntentionError(f"gh pr view {number} failed: {p.stderr.strip()}")
+        return json.loads(p.stdout)
+
+    def pr_commits(self, info: dict) -> list[str]:
+        """The commits a merged pull request left on this branch, for any merge method."""
+        n = info["number"]
+        mc = (info.get("mergeCommit") or {}).get("oid")
+        if info.get("state") != "MERGED" or not mc:
+            raise IntentionError(f"PR #{n} is not merged yet. Record it once it is merged "
+                                 "(or attach commits now with --commits A..B)")
+        if not git_ok("cat-file", "-e", f"{mc}^{{commit}}", cwd=self.root):
+            raise IntentionError(f"PR #{n}'s merge commit {mc[:10]} isn't here yet; run `git pull` first")
+        if not git_ok("merge-base", "--is-ancestor", mc, "HEAD", cwd=self.root):
+            raise IntentionError(f"PR #{n} was merged into {info.get('baseRefName')}, which isn't "
+                                 "checked out here (or needs a `git pull`)")
+        parents = git("rev-list", "--parents", "-n", "1", mc, cwd=self.root).split()[1:]
+        if len(parents) > 1:  # merge commit: it and everything it brought in
+            shas = git("rev-list", "--reverse", f"{parents[0]}..{mc}", cwd=self.root).split()
+        else:
+            pr_shas = [c["oid"] for c in info.get("commits", [])]
+            heads = [c.get("messageHeadline") for c in info.get("commits", [])]
+            shas = [mc]  # squash
+            if mc in pr_shas:  # fast-forward
+                shas = [s for s in pr_shas if git_ok("cat-file", "-e", s, cwd=self.root)]
+            elif len(pr_shas) > 1:  # rebase: same subjects, new hashes
+                out = git("log", "--first-parent", "-n", str(len(pr_shas)), "--format=%H%x1f%s",
+                          mc, cwd=self.root)
+                recent = [ln.split("\x1f", 1) for ln in out.splitlines()][::-1]
+                if [s for _, s in recent] == heads:
+                    shas = [h for h, _ in recent]
+        mentioned = set()
+        for s in shas:
+            ints, _ = scan_refs(git("log", "-1", "--format=%B", s, cwd=self.root))
+            mentioned |= {i for i in ints if i in self.intentions()}
+        if mentioned:
+            raise IntentionError(f"PR #{n} already carries intention {', '.join(sorted(mentioned))}; "
+                                 "it was recorded when it was made")
+        return shas
+
+    # ============================================================== merges
+    def reconcile(self, branch: str | None = None) -> list[str]:
+        """Bring a branch's run up to date with intentions merged into it.
+
+        Finds intention ids in commits that arrived by merge, squash or rebase. If one
+        continues the run's head, the head moves forward; if it is a sibling, a merge
+        node joins the two so replays rebuild both, in merge order.
+        """
+        branch = self._branch(branch)
+        if not branch or not self.initialized:
+            return []
+        tip = rev_parse(f"refs/heads/{branch}", self.root)
+        if not tip:
+            return []
+        run = self.get_run(branch)
+        if run and (run.get("queue") or run.get("replaying")):
+            return []
+        st = self._state()
+        seen = st["seen"].get(branch)
+        if seen == tip:
+            return []
+        path = self.run_path(run)
+        if seen and git_ok("cat-file", "-e", f"{seen}^{{commit}}", cwd=self.root):
+            rng, opts = f"{seen}..{tip}", ()
+        elif path and self.base_of(path):
+            rng, opts = f"{self.base_of(path)}..{tip}", ()
+        else:
+            rng, opts = tip, ("--max-count=2000",)
+        known = self.intentions()
+        adopt_i, _ = self._adoptions()
+        found, unknown = [], set()
+        for sha, _, _, _, body in self._bodies(rng, "--reverse", *opts):
+            ints, _ = scan_refs(body)
+            for i in ints + adopt_i.get(sha, []):
+                if i not in known:
+                    unknown.add(i)
+                elif i not in found:
+                    found.append(i)
+        notes = []
+        covered = set(path)
+        cands = [y for y in found if y not in covered]
+        anc = {y: set(self.path_to(y)) for y in cands}
+        tips = [y for y in cands if not any(z != y and y in anc[z] for z in cands)]
+        if tips:
+            run = run or self._blank_run(branch)
+            changes = {}
+            head = run.get("head")
+            for y in tips:
+                if head and y in set(self.path_to(head)):
+                    continue
+                if not head or head in anc[y]:
+                    head = y
+                    notes.append(f"{branch} continues with intention {y} \"{known[y]['title']}\"")
+                    continue
+                mid = new_id()
+                title = title_of(f"merge {known[head]['title']} + {known[y]['title']}")
+                rec = {"id": mid, "kind": "merge", "parent": head, "merged": [y], "title": title,
+                       "prompt": "", "created": now(), "author": user_name(self.root),
+                       "source": "merge", "branch": branch}
+                changes[f"intentions/{mid}.json"] = rec
+                known[mid] = rec  # the cache, so path_to() sees it before it is written
+                head = mid
+                notes.append(f"{branch} merged intention {y} \"{known[y]['title']}\" "
+                             f"(merge node {mid})")
+            if head != run.get("head"):
+                run["head"] = head
+                run.setdefault("starts", {})[head] = tip
+                changes.update(self.save_run_changes(run))
+            if changes:
+                self.write(changes, f"{branch}: take in merged intentions")
+                closed = self.close(branch)
+                if closed:
+                    notes.append(f"closed {closed['kind']} {closed['id']}; commits are untagged "
+                                 "until the next `new`, `clarify` or `reopen`")
+        if unknown:
+            notes.append(f"commits on {branch} mention intention(s) {', '.join(sorted(unknown))} that "
+                         "aren't in your intentions branch; run `git intention pull`")
+        else:
+            st = self._state()
+            st["seen"][branch] = tip
+            self._save_state(st)
+        return notes
+
+    def forget_seen(self):
+        st = self._state()
+        st["seen"] = {}
+        self._save_state(st)
 
     # ======================================================= forks / replay
     def fork(self, new_branch: str, at: str = "@", worktree: str | None = None,
@@ -373,10 +740,16 @@ class Repo:
             raise IntentionError("nothing to fork from: the current branch has no intentions")
         commit = self.boundary(src["branch"], iid)
         run = self._blank_run(new_branch, iid, model=src.get("model"), agent=src.get("agent"),
-                              forked_from={"branch": src["branch"], "intention": iid, "commit": commit})
+                              forked_from={"branch": src["branch"], "intention": iid, "commit": commit},
+                              starts=self._starts_upto(src, iid))
         cwd = self._make_branch(new_branch, commit, worktree, checkout)
         self.write(self.save_run_changes(run), f"fork {new_branch} from {src['branch']}@{iid}")
         return run, cwd
+
+    def _starts_upto(self, run: dict | None, iid: str) -> dict:
+        """The start markers of `run` for the path up to `iid` (they stay valid on a fork)."""
+        keep = set(self.path_to(iid))
+        return {k: v for k, v in ((run or {}).get("starts") or {}).items() if k in keep}
 
     def _make_branch(self, branch, commit, worktree, checkout) -> str:
         if rev_parse(f"refs/heads/{branch}", self.root):
@@ -416,9 +789,10 @@ class Repo:
             start = self.boundary(src_branch, x)
             head, queue = x, path[path.index(x) + 1:]
             forked_from = {"branch": src_branch, "intention": x, "commit": start}
+            starts = self._starts_upto(self.get_run(src_branch), x)
         else:
             start = self.base_of(path)
-            head, queue = None, path
+            head, queue, starts = None, path, {}
         if not start:
             raise IntentionError("the root intention has no base commit to start from")
         if agent and agent not in self.config()["agents"]:
@@ -426,27 +800,39 @@ class Repo:
         wt = None if here else (worktree or self.default_worktree(new_branch))
         cwd = self._make_branch(new_branch, start, wt, checkout=True)
         run = self._blank_run(new_branch, head, queue=queue, model=model, agent=agent,
-                              replay_of=tip_id, forked_from=forked_from, worktree=wt)
+                              replay_of=tip_id, forked_from=forked_from, worktree=wt,
+                              starts=starts, replaying=bool(queue))
         self.write(self.save_run_changes(run), f"replay {new_branch}: {len(queue)} intentions")
         return run, cwd
 
     def advance(self, commit_leftovers: bool = True) -> dict | None:
-        """Close the current replay step and move to the next queued intention."""
+        """Finish the current replay step and move to the next queued intention.
+
+        Merge nodes have no prompt: the replay passes through them. Returns None when
+        the replay is over (and marks it finished).
+        """
         run = self.current_run()
-        if not run.get("queue"):
+        if not run.get("queue") and not run.get("replaying"):
             return None
-        if run["head"] and is_dirty(self.root):
+        if run.get("head") and is_dirty(self.root):
             if not commit_leftovers:
                 raise IntentionError("uncommitted changes; commit them or drop --no-commit")
             self.commit_work(run["head"])
-        run["head"] = run["queue"].pop(0)
-        self.write(self.save_run_changes(run), f"replay {run['branch']}: next {run['head']}")
-        return self.intention(run["head"])
+        while run.get("queue"):
+            run["head"] = run["queue"].pop(0)
+            run.setdefault("starts", {})[run["head"]] = rev_parse("HEAD", self.root)
+            if not self.is_merge(run["head"]):
+                self.write(self.save_run_changes(run), f"replay {run['branch']}: next {run['head']}")
+                return self.intention(run["head"])
+        run.pop("replaying", None)
+        self.write(self.save_run_changes(run), f"replay {run['branch']}: finished")
+        return None
 
     def abort_replay(self) -> int:
         run = self.current_run()
         n = len(run.get("queue", []))
         run["queue"] = []
+        run.pop("replaying", None)
         self.write(self.save_run_changes(run), f"replay {run['branch']}: abort")
         return n
 
@@ -572,7 +958,7 @@ class Repo:
             run = self.get_run(branch)
             if not run or not run.get("head"):
                 raise IntentionError(f"branch {branch} has no intentions")
-            path = self.path_to(run["head"])
+            path = self.run_path(run)
             if at:
                 ids = [self.resolve(at, branch=branch)]
             elif each:
@@ -670,6 +1056,8 @@ class Repo:
         git("fetch", "-q", remote, f"+{self.store.ref}:{tracking}", cwd=self.root)
         theirs = rev_parse(tracking, self.root)
         ours = rev_parse(self.store.ref, self.root)
+        self.forget_seen()
+        self._intentions = None
         if not ours or git_ok("merge-base", "--is-ancestor", ours, theirs, cwd=self.root):
             git("update-ref", self.store.ref, theirs, cwd=self.root)
             return "fast-forwarded"

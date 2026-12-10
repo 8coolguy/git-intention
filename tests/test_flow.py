@@ -285,6 +285,165 @@ class Flow(unittest.TestCase):
         p = self.gi("new", "--base", "side", "x", check=False)
         self.assertIn("not an ancestor", p.stderr)
 
+    # ------------------------------------------------- open / close tagging
+    def test_commits_are_tagged_only_while_open(self):
+        a = self.new("alpha: first")
+        self.work("alpha")
+        self.assertIn("nothing open", self.gi("done").stdout + self.gi("status").stdout)
+        self.work("chore")  # after `done`: untagged
+        self.assertEqual(self.trailers(), [a])
+        self.assertIn("add chore  (untagged)", self.gi("log").stdout)
+        self.gi("reopen")
+        self.work("more")
+        self.assertEqual(self.trailers(), [a, a])
+
+    def test_clarification_commits_and_late_clarifications(self):
+        a = self.new("alpha: first")
+        self.work("alpha")
+        b = self.new("beta: second")
+        self.work("beta")
+        ends = lambda: [ln for ln in self.gi("show", a).stdout.splitlines() if "ends at" in ln]
+        end_of_a = ends()
+        out = self.gi("clarify", "--on", "#1", "alpha should shout").stdout
+        cid = out.split()[2]
+        self.sh("echo ALPHA > alpha.txt && git commit -qam 'shout alpha'")
+        msg = self.sh("git log -1 --format=%B")
+        self.assertIn(f"Clarification: {cid}", msg)
+        self.assertNotIn("Intention:", msg)
+        log = self.gi("log").stdout
+        self.assertIn(f"shout alpha  clarification {cid}, landed after #2", log)
+        # a late clarification doesn't move where #1 ended
+        self.assertEqual(ends(), end_of_a)
+        self.gi("fork", "alt", "--at", "#1")
+        with open(os.path.join(self.repo, "alpha.txt")) as fh:
+            self.assertEqual(fh.read(), "alpha\n")
+        self.assertTrue(b)
+
+    def test_stop_hook_closes_what_its_session_opened(self):
+        self.gi("hook", "claude-prompt",
+                input=json.dumps({"prompt": "alpha: x", "cwd": self.repo, "session_id": "s1"}))
+        self.gi("new", "--inbox", "1")
+        stop = lambda sid: self.gi("hook", "claude-stop",
+                                   input=json.dumps({"cwd": self.repo, "session_id": sid}))
+        stop("s2")  # another session
+        self.assertIn("open: intention", self.gi("status").stdout)
+        self.sh("echo wip > alpha.txt")
+        stop("s1")  # uncommitted work: stays open
+        self.assertIn("open: intention", self.gi("status").stdout)
+        self.sh("git add -A && git commit -qm alpha")
+        stop("s1")
+        self.assertIn("nothing open", self.gi("status").stdout)
+        # what a human opened is closed by `done` or the next `new`, not by an agent's turn
+        self.new("beta: by hand")
+        stop("s1")
+        self.assertIn("open: intention", self.gi("status").stdout)
+
+    # ---------------------------------------------------------- merges / PRs
+    def branch_with(self, name, prompt):
+        """A feature branch off master with one intention and a commit."""
+        self.sh(f"git checkout -q -b {name} master")
+        iid = self.new(prompt)
+        self.work(prompt.split(":")[0])
+        self.sh("git checkout -q master")
+        return iid
+
+    def test_sibling_branches_merge_into_a_merge_node(self):
+        a = self.new("alpha: make alpha")
+        self.work("alpha")
+        self.gi("done")
+        ga = self.branch_with("fa", "ga: feature a")
+        gb = self.branch_with("fb", "gb: feature b")
+        self.sh("git merge -q fa")  # fast-forward: the post-merge hook moves the head
+        self.assertIn(ga, self.gi("status").stdout)
+        p = subprocess.run("git merge -q --no-ff fb -m 'Merge fb'", shell=True, cwd=self.repo,
+                           env=self.env, capture_output=True, text=True)
+        self.assertIn("merge node", p.stderr)
+        self.assertNotIn("Intention:", self.sh("git log -1 --format=%B"))  # merge commit untagged
+        tree = self.gi("tree").stdout
+        self.assertIn(f"⑂ merge of {ga}, {gb}", tree)
+        log = self.gi("log").stdout
+        self.assertIn("Merge fb", log.split(gb)[1])  # the merge commit carries fb's work
+        # ga ends where fb's merge begins
+        fa_tip = self.sh("git rev-parse fa").strip()
+        self.assertIn(f"master ends at {fa_tip[:10]}", self.gi("show", ga).stdout)
+        # a replay rebuilds both, in merge order, and ends on the merge node
+        self.gi("replay", "run/m", "--agent", "fake")
+        wt = self.repo + "--run-m"
+        self.assertEqual(self.trailers(cwd=wt), [gb, ga, a])
+        self.assertTrue(os.path.exists(os.path.join(wt, "gb.txt")))
+        self.assertIn("⑂ merge of", self.gi("status", cwd=wt).stdout + self.gi("log", cwd=wt).stdout)
+
+    def test_squash_merge_is_noticed_on_the_next_command(self):
+        self.new("alpha: make alpha")
+        self.work("alpha")
+        self.gi("done")
+        ga = self.branch_with("fa", "ga: feature a")
+        self.sh("git merge -q --squash fa && "
+                f"git commit -qm 'Feature a (#5)' -m '* add ga' -m 'Intention: {ga}'")
+        self.assertIn(f"Intention: {ga}", self.sh("git log -1 --format=%B"))
+        status = self.gi("status")
+        self.assertIn("continues with intention", status.stderr)
+        self.assertIn(ga, status.stdout)
+        self.assertIn("Feature a (#5)", self.gi("log").stdout.split(ga)[1])
+
+    def test_unknown_intentions_suggest_a_pull(self):
+        self.new("alpha: make alpha")
+        self.sh("git commit -q --allow-empty -m x -m 'Intention: deadbeef'")
+        self.assertIn("git intention pull", self.gi("status").stderr)
+
+    def fake_gh(self, pr):
+        path = os.path.join(self.tmp, "bin", "gh")
+        with open(path, "w") as fh:
+            fh.write(f"#!/bin/sh\ncat <<'JSON'\n{json.dumps(pr)}\nJSON\n")
+        os.chmod(path, 0o755)
+
+    def test_pull_request_without_intention_becomes_one(self):
+        a = self.new("alpha: make alpha")
+        self.work("alpha")
+        self.gi("done")
+        self.sh("git checkout -q -b pr")
+        self.work("p1")
+        self.work("p2")
+        self.sh("git checkout -q master && git merge -q --no-ff pr -m 'Merge pull request #7'")
+        merge = self.sh("git rev-parse HEAD").strip()
+        self.fake_gh({"number": 7, "title": "pee: add p files", "body": "with care",
+                      "state": "MERGED", "mergeCommit": {"oid": merge}, "baseRefName": "master",
+                      "commits": [{"oid": "x", "messageHeadline": "add p1"},
+                                  {"oid": "y", "messageHeadline": "add p2"}]})
+        iid = self.new("", None, "--pr", "7", "--body")
+        self.assertEqual(self.gi("prompt").stdout.strip(), "pee: add p files\n\nwith care")
+        log = self.gi("log").stdout.split(iid)[1]
+        self.assertIn("Merge pull request #7  (adopted)", log)
+        self.assertIn("nothing open", self.gi("status").stdout)
+        # a later PR that fixes intention #1: a clarification, attached to its commits
+        self.work("fix")
+        self.fake_gh({"number": 8, "title": "make alpha louder", "state": "MERGED",
+                      "mergeCommit": {"oid": self.sh("git rev-parse HEAD").strip()},
+                      "baseRefName": "master", "commits": [{"oid": "z", "messageHeadline": "squashed"}]})
+        self.gi("clarify", "--pr", "8", "--on", "#1")
+        log = self.gi("log").stdout
+        self.assertIn("landed after #2", log.split(iid)[0])
+        # a PR made with git-intention is already recorded
+        self.fake_gh({"number": 9, "title": "t", "state": "MERGED",
+                      "mergeCommit": {"oid": self.sh("git rev-parse HEAD~2").strip()},
+                      "baseRefName": "master", "commits": []})
+        p = self.gi("new", "--pr", "9", check=False)
+        self.assertIn(f"already carries intention {a}", p.stderr)
+
+    def test_commits_range_attaches_existing_work(self):
+        self.new("alpha: make alpha")
+        self.work("alpha")
+        self.gi("done")
+        start = self.sh("git rev-parse HEAD").strip()
+        self.work("b1")
+        self.work("b2")
+        iid = self.new("beta: the b files", None, "--commits", f"{start}..HEAD")
+        log = self.gi("log").stdout.split(iid)[1]
+        self.assertIn("add b1  (adopted)", log)
+        self.assertIn("add b2  (adopted)", log)
+        p = self.gi("new", "--commits", "nope..HEAD", "x", check=False)
+        self.assertIn("not a commit or range", p.stderr)
+
     def test_deleting_the_branch_turns_everything_off(self):
         self.gi("setup", "claude")
         self.new("alpha: make alpha")

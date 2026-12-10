@@ -67,6 +67,9 @@ def read_text(words: list[str], use_editor: bool, help_text: str, initial: str =
 def label(repo: Repo, iid: str, path: list[str] | None = None) -> str:
     it = repo.intention(iid)
     n = (path or repo.path_to(iid)).index(iid) + 1
+    if it.get("kind") == "merge":
+        names = ", ".join(yellow(x) for x in repo.parents(iid))
+        return f"{bold('#' + str(n))} {yellow(iid)} {cyan('⑂ merge of')} {names}"
     return f"{bold('#' + str(n))} {yellow(iid)} {it['title']}"
 
 
@@ -105,18 +108,32 @@ def cmd_status(repo: Repo, a):
         hint("`git intention next` moves to the next queued intention")
 
 
+def pr_text(info: dict, body: bool) -> str:
+    text = info["title"].strip()
+    if body and (info.get("body") or "").strip():
+        text += "\n\n" + info["body"].strip()
+    return text
+
+
 def cmd_new(repo: Repo, a):
-    item = None
-    if a.inbox is not None:
+    item, commits = None, None
+    if a.pr is not None:
+        info = repo.pr_info(a.pr)
+        commits = repo.pr_commits(info)
+        prompt = pr_text(info, a.body)
+    elif a.inbox is not None:
         item = repo.peek_inbox(a.inbox)
         prompt = item["prompt"]
     else:
         prompt = read_text(a.prompt, a.edit, "Write the prompt for this intention.\n"
                            "It is replayed verbatim to every model, so make it stand on its own.\n"
                            "Lines starting with # are ignored.")
+    if a.commits:
+        commits = repo.rev_range(a.commits)
     rec = repo.add_intention(prompt, title=a.title, root=a.root,
-                             source=a.source or ("agent" if item else "user"),
-                             commit_leftovers=a.commit, base=a.base)
+                             source=a.source or ("agent" if item else "pr" if a.pr else "user"),
+                             commit_leftovers=a.commit, base=a.base, commits=commits, pr=a.pr,
+                             session=item.get("session") if item else None)
     if item:
         repo.take_inbox(a.inbox)
     print(f"✓ new intention {label(repo, rec['id'])}")
@@ -127,28 +144,75 @@ def cmd_new(repo: Repo, a):
         if rec.get("adopted"):
             n = len(git("rev-list", f"{rec['base']}..{rec['adopted']}", cwd=repo.root).split())
             print(dim(f"  adopted {n} existing commit(s) after it as this intention's work"))
-    hint("commits on this branch are now tagged with this intention")
+    if commits:
+        print(dim(f"  attached {len(commits)} existing commit(s)"
+                  + (f" from PR #{a.pr}" if a.pr else "")))
+        hint("its work is already done, so nothing is open; new commits stay untagged")
+    else:
+        hint("open: commits on this branch are tagged with it until `git intention done`, "
+             "the next `new`, or the end of the agent's turn")
 
 
 def cmd_clarify(repo: Repo, a):
-    if a.inbox is not None:
-        text = repo.peek_inbox(a.inbox)["prompt"]
+    item, commits = None, None
+    if a.pr is not None:
+        info = repo.pr_info(a.pr)
+        commits = repo.pr_commits(info)
+        text = pr_text(info, a.body)
+    elif a.inbox is not None:
+        item = repo.peek_inbox(a.inbox)
+        text = item["prompt"]
     else:
         text = read_text(a.text, a.edit, "Clarification for the current intention (not replayed).")
+    if a.commits:
+        commits = repo.rev_range(a.commits)
     if not text:
         raise IntentionError("empty clarification")
-    rec = repo.add_clarification(text, on=a.on)
-    if a.inbox is not None:
+    rec = repo.add_clarification(text, on=a.on, commits=commits, pr=a.pr,
+                                 session=item.get("session") if item else None)
+    if item:
         repo.take_inbox(a.inbox)
     print(f"✓ clarification {rec['id']} on {label(repo, rec['intention'])} ({rec['branch']})")
+    if commits:
+        print(dim(f"  attached {len(commits)} existing commit(s)"
+                  + (f" from PR #{a.pr}" if a.pr else "")))
+    else:
+        hint("open: commits are tagged `Clarification: " + rec["id"] + "` until `git intention done`")
     if a.send:
         run = repo.current_run()
         agent = a.agent or run.get("agent")
         if not agent:
             raise IntentionError("no agent known for this run; pass --agent")
         code = repo.run_agent(agent, run.get("model"), text, resume=True)
-        repo.commit_work(rec["intention"], f"clarify: {text.splitlines()[0][:60]}")
+        repo.commit_work(rec["id"], f"clarify: {text.splitlines()[0][:60]}", key="Clarification")
         print(f"agent exited with {code}")
+
+
+def describe_item(repo: Repo, item: dict) -> str:
+    if item["kind"] == "intention":
+        return f"intention {label(repo, item['id'])}"
+    return f"clarification {yellow(item['id'])} of {label(repo, item['intention'])}"
+
+
+def cmd_done(repo: Repo, a):
+    repo.require_init()
+    item = repo.close()
+    if not item:
+        print("nothing is open; commits are not being tagged")
+        return
+    print(f"✓ closed {describe_item(repo, item)}")
+    hint("new commits stay untagged until the next `new`, `clarify` or `reopen`")
+
+
+def cmd_reopen(repo: Repo, a):
+    repo.require_init()
+    session = None
+    if a.inbox is not None:
+        session = repo.peek_inbox(a.inbox).get("session")
+    item = repo.reopen(session=session)
+    if a.inbox is not None:
+        repo.take_inbox(a.inbox)
+    print(f"✓ reopened {describe_item(repo, item)}")
 
 
 def cmd_edit(repo: Repo, a):
@@ -172,39 +236,48 @@ def cmd_log(repo: Repo, a):
     repo.require_init()
     branch = a.branch or repo.current_branch()
     run = repo.get_run(branch)
-    if not run or not run.get("head"):
+    path = repo.run_path(run)
+    if not path:
         print(f"{branch} has no intentions yet.")
         return
-    path = repo.path_to(run["head"])
+    index = {iid: k for k, iid in enumerate(path)}
     clar = {}
     for cl in repo.clarifications():
-        if cl["branch"] == branch:
+        if cl["branch"] == branch or cl["intention"] in index:
             clar.setdefault(cl["intention"], []).append(cl)
-    commits = repo.path_commits(branch, path)
     by = {}
-    for cm in commits:
-        by.setdefault(cm["intention"], []).append(cm)
+    for cm in repo.attribute(branch, path, run):
+        by.setdefault(cm["owner"], []).append(cm)
     meta = ", ".join(f"{k}={run[k]}" for k in ("agent", "model") if run.get(k))
     print(bold(branch) + (dim(f"  ({meta})") if meta else ""))
     if run.get("forked_from"):
         f = run["forked_from"]
         print(dim(f"forked from {f['branch']} at {f['intention']}"))
+    item = repo.open_item(branch)
     for iid in path:
         marker = green(" ← head") if iid == run["head"] else ""
+        if item and item["kind"] == "intention" and item["id"] == iid:
+            marker += cyan(" (open)")
         print(f"{label(repo, iid, path)}{marker}")
-        if a.prompts:
+        if a.prompts and not repo.is_merge(iid):
             for ln in repo.intention(iid)["prompt"].splitlines():
                 print(dim(f"    │ {ln}"))
         for cm in by.get(iid, []):
-            tag = dim("  (adopted)") if cm.get("adopted") else ""
+            tag = ""
+            if cm["kind"] == "adopted" or (cm["kind"] == "intention" and cm["sha"] in
+                                           repo.intention(iid).get("commits", [])):
+                tag = dim("  (adopted)")
+            elif cm["kind"] == "clarification":
+                tag = yellow(f"  clarification {cm['clarification']}")
+                if cm["late"]:
+                    tag += dim(f", landed after #{cm['span'] + 1}")
+            elif cm["kind"] is None:
+                tag = dim("  (untagged)")
             print(f"    {cyan(cm['short'])} {cm['subject']}{tag}")
         for cl in clar.get(iid, []):
-            print(f"    {yellow('↳ clarified:')} {cl['text'].splitlines()[0]}")
-    other = [cm for cm in commits if cm["intention"] not in path]
-    if other:
-        print(dim("untagged commits:"))
-        for cm in other:
-            print(f"    {cyan(cm['short'])} {cm['subject']}")
+            where = "" if cl["branch"] == branch else dim(f" (on {cl['branch']})")
+            opened = cyan(" (open)") if item and item["id"] == cl["id"] else ""
+            print(f"    {yellow('↳ clarified:')} {cl['text'].splitlines()[0]}{where}{opened}")
     if run.get("queue"):
         print(dim(f"queued for replay ({len(run['queue'])}):"))
         full = path + run["queue"]
@@ -224,7 +297,7 @@ def cmd_tree(repo: Repo, a):
         if not r.get("head"):
             continue
         heads.setdefault(r["head"], []).append(r["branch"])
-        for iid in repo.path_to(r["head"]):
+        for iid in repo.run_path(r):
             members.setdefault(iid, set()).add(r["branch"])
 
     def walk(parent, prefix):
@@ -235,8 +308,7 @@ def cmd_tree(repo: Repo, a):
             tags = []
             for b in heads.get(it["id"], []):
                 tags.append(green(b + ("*" if b == current else "")))
-            n = len(repo.path_to(it["id"]))
-            line = f"{prefix}{branch_glyph}{bold('#' + str(n))} {yellow(it['id'])} {it['title']}"
+            line = f"{prefix}{branch_glyph}{label(repo, it['id'])}"
             if tags:
                 line += "  ← " + ", ".join(tags)
             elif a.verbose and it["id"] in members:
@@ -257,12 +329,16 @@ def cmd_show(repo: Repo, a):
     if it.get("base"):
         adopted = f", adopted work up to {it['adopted'][:10]}" if it.get("adopted") else ""
         print(dim(f"replays start at {it['base'][:10]}{adopted}"))
-    if it.get("parent"):
-        print(f"parent:   {label(repo, it['parent'])}")
+    for p in repo.parents(iid):
+        print(f"parent:   {label(repo, p)}")
+    if it.get("pr"):
+        print(dim(f"from pull request #{it['pr']}"))
+    if it.get("commits"):
+        print(dim(f"attached commits: {', '.join(x[:10] for x in it['commits'])}"))
     for k in repo.children(iid):
         print(f"child:    {label(repo, k['id'])}")
     for r in repo.runs():
-        if r.get("head") and iid in repo.path_to(r["head"]):
+        if iid in repo.run_path(r):
             try:
                 end = repo.boundary(r["branch"], iid)[:10]
             except IntentionError:
@@ -293,8 +369,7 @@ def cmd_runs(repo: Repo, a):
         star = "*" if r["branch"] == current else " "
         where = ""
         if r.get("head"):
-            n = len(repo.path_to(r["head"]))
-            where = f"at #{n} {r['head']}"
+            where = f"at #{len(repo.run_path(r))} {r['head']}"
         q = f", {len(r['queue'])} queued" if r.get("queue") else ""
         meta = " ".join(str(r[k]) for k in ("agent", "model") if r.get(k))
         print(f"{star} {green(r['branch'].ljust(28))} {where}{q}  {dim(meta)}")
@@ -550,6 +625,8 @@ def cmd_push(repo: Repo, a):
 
 def cmd_pull(repo: Repo, a):
     print(f"✓ {repo.pull(a.remote)}")
+    for note in repo.reconcile():
+        print(f"✓ {note}")
 
 
 def cmd_setup(repo: Repo, a):
@@ -571,6 +648,10 @@ def cmd_hook(a):
         hooks.claude_prompt_hook()
     elif a.name == "claude-session":
         hooks.claude_session_hook()
+    elif a.name == "claude-stop":
+        hooks.claude_stop_hook()
+    elif a.name == "post-merge":
+        hooks.post_merge_hook()
 
 
 # ================================================================= parser
@@ -591,16 +672,28 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--base", metavar="COMMIT",
                    help="start a new tree whose replays begin at this earlier commit; commits after it "
                         "are adopted as this intention's work (implies --root)")
-    s.add_argument("--commit", action="store_true", help="commit leftover changes to the previous intention first")
+    s.add_argument("--commit", action="store_true", help="commit leftover changes to what is open first")
+    s.add_argument("--pr", type=int, metavar="N",
+                   help="record merged pull request N: its title is the prompt, its commits the work (needs gh)")
+    s.add_argument("--body", action="store_true", help="with --pr: add the PR description to the prompt")
+    s.add_argument("--commits", metavar="RANGE",
+                   help="attach existing commits (A..B, or one commit) as this intention's work")
     s.add_argument("--source", help=argparse.SUPPRESS)
 
     s = sub.add_parser("clarify", help="attach a model-specific clarification (never replayed)")
     s.add_argument("text", nargs="*")
     s.add_argument("-e", "--edit", action="store_true")
-    s.add_argument("--on", default="@", help="intention (default: current)")
+    s.add_argument("--on", default="@", help="intention (default: current), e.g. #1 for a late fix")
     s.add_argument("--inbox", type=int, metavar="N")
+    s.add_argument("--pr", type=int, metavar="N", help="merged pull request N is this clarification")
+    s.add_argument("--body", action="store_true", help="with --pr: include the PR description")
+    s.add_argument("--commits", metavar="RANGE", help="attach existing commits (A..B, or one commit)")
     s.add_argument("--send", action="store_true", help="also send it to this run's agent (resumes its session)")
     s.add_argument("--agent")
+
+    sub.add_parser("done", help="close the open intention or clarification; later commits stay untagged")
+    s = sub.add_parser("reopen", help="tag commits with what was last closed again")
+    s.add_argument("--inbox", type=int, metavar="N", help="drop inbox prompt N (a \"keep going\")")
 
     s = sub.add_parser("edit", help="edit an intention's prompt or title")
     s.add_argument("id")
@@ -714,19 +807,23 @@ def build_parser() -> argparse.ArgumentParser:
                    help="install for every repo (~/.claude) instead of this one")
 
     s = sub.add_parser("hook", help=argparse.SUPPRESS)
-    s.add_argument("name", choices=["commit-msg", "claude-prompt", "claude-session"])
+    s.add_argument("name", choices=["commit-msg", "post-merge", "claude-prompt", "claude-session",
+                                    "claude-stop"])
     s.add_argument("args", nargs="*")
     return p
 
 
 COMMANDS = {
     "init": cmd_init, "status": cmd_status, None: cmd_status, "new": cmd_new,
-    "clarify": cmd_clarify, "edit": cmd_edit, "prompt": cmd_prompt, "log": cmd_log,
+    "clarify": cmd_clarify, "done": cmd_done, "reopen": cmd_reopen, "edit": cmd_edit, "prompt": cmd_prompt, "log": cmd_log,
     "tree": cmd_tree, "show": cmd_show, "runs": cmd_runs, "fork": cmd_fork,
     "replay": cmd_replay, "next": cmd_next, "inbox": cmd_inbox, "capture": cmd_capture,
     "spec": cmd_spec, "test": cmd_test, "config": cmd_config, "push": cmd_push,
     "pull": cmd_pull, "setup": cmd_setup,
 }
+
+# commands that skip the check for intentions that arrived by merge
+NO_RECONCILE = {"init", "setup", "push", "pull", "capture", "inbox", "config", "prompt"}
 
 
 def main(argv=None):
@@ -744,7 +841,14 @@ def main(argv=None):
             for note in hooks.setup_claude(None, True):
                 print(f"✓ {note}")
             return 0
-        COMMANDS[a.cmd](Repo(), a)
+        repo = Repo()
+        if a.cmd not in NO_RECONCILE and repo.initialized:
+            try:
+                for note in repo.reconcile():
+                    print(dim(f"git-intention: {note}"), file=sys.stderr)
+            except (IntentionError, GitError):
+                pass
+        COMMANDS[a.cmd](repo, a)
         return 0
     except (IntentionError, GitError) as e:
         print(red(f"error: {e}"), file=sys.stderr)

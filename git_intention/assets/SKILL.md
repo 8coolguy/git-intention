@@ -21,6 +21,7 @@ exactly one of these:
 |---|---|---|
 | A **new goal**: a feature, change of direction or task that any model should do to rebuild this project | `git intention new --inbox N --commit` | yes |
 | A **clarification**: feedback on *your* output (fix this bug you made, wrong library, wrong style, "no, I meant…") | `git intention clarify --inbox N` | no |
+| A **continuation**: "keep going", "finish it", "continue" on the work you just did | `git intention reopen --inbox N` | — |
 | A **spec**: a requirement that every model's output must meet, which can be tested | `git intention spec feature add <slug> -t "<title>" --inbox N` | used by tests |
 | **Not project work**: a question, an explanation, a git chore, chit-chat | `git intention inbox drop N` | no |
 
@@ -33,6 +34,11 @@ How to decide:
   user's words unchanged; don't rewrite them.
 - If the prompt sets a goal and also states a testable requirement, file it as an
   intention, then add the feature with `-d "<requirement>"` (no `--inbox`).
+- A clarification of an **earlier** intention (not the current one) takes
+  `--on #K`, e.g. `git intention clarify --inbox N --on #1`.
+- About a pull request: "PR 42 should count as a feature" →
+  `git intention new --pr 42`; "PR 43 fixed #1" → `git intention clarify --pr 43 --on #1`.
+  Drop the inbox prompt afterwards. A PR made with git-intention needs nothing.
 - `--commit` commits leftover work from the previous intention, so it isn't
   credited to the new one.
 - If you can't tell, ask the user in one short question.
@@ -43,8 +49,14 @@ commands with the text directly: `git intention new "<prompt>"`,
 
 ## While working
 
-- **Commit when the intention's work is done**, or at sensible checkpoints. A git
-  hook tags each commit with `Intention: <id>`, so don't add that trailer yourself.
+- `new` and `clarify` **open** what you filed: until it closes, a git hook tags each
+  commit with `Intention: <id>` or `Clarification: <id>`. Don't add these trailers
+  yourself.
+- **Commit your work before your turn ends.** It closes when your turn ends (if
+  your work is committed), so commits made after that are untagged. Agents without
+  a Stop hook run `git intention done` when they finish.
+- Work that isn't part of the user's goal, like a dependency bump the user asked for
+  in passing, goes in after `git intention done` so it stays untagged.
 - Don't check out or edit the `intentions` branch. It's managed by the tool.
 - Tests the user wants every model to pass belong in the spec:
   - Add the file: `git intention spec test add tests/test_x.py --feature <slug>`.
@@ -55,7 +67,7 @@ commands with the text directly: `git intention new "<prompt>"`,
 
 ## Useful commands
 
-- `git intention status`: current branch, intention and inbox.
+- `git intention status`: current branch, intention, what's open, inbox.
 - `git intention log [-p]`: intentions on this branch with their commits and clarifications.
 - `git intention tree`: the whole tree, with each run's head.
 - `git intention show [#N|id]`, `git intention prompt [id]`
