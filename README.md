@@ -63,6 +63,8 @@ printf '#!/bin/sh\nPYTHONPATH="$HOME/dev/git-intention" exec python3 -m git_inte
 </details>
 
 To upgrade, run `uv tool upgrade git-intention` (or `pipx upgrade git-intention`).
+Then run `git intention init` (and `git intention setup claude`, if you use it) again
+in each repo, so its hooks and the agent skill match the new version.
 
 ---
 
@@ -70,7 +72,7 @@ To upgrade, run `uv tool upgrade git-intention` (or `pipx upgrade git-intention`
 
 ```sh
 mkdir todo && cd todo && git init
-git intention init                 # creates the intentions branch and the commit hook
+git intention init                 # creates the intentions branch and two git hooks
 git intention setup claude         # optional: let Claude Code file prompts for you
 claude                             # work as usual
 ```
@@ -140,9 +142,9 @@ git intention new --base $(git rev-list --max-parents=0 HEAD) \
   - `replay --from main@#1` and `test` treat them as #1's result.
 - `--base` must be an ancestor of HEAD, and it implies `--root`.
 
-> **Uses husky or pre-commit?** `init` keeps your existing `commit-msg` hook and
-> runs it first. If a tool later regenerates its hooks (for example, husky on
-> `npm install`), run `git intention init` again to reinstall tagging.
+> **Uses husky or pre-commit?** `init` keeps your existing `commit-msg` and
+> `post-merge` hooks and runs them first. If a tool later regenerates its hooks (for
+> example, husky on `npm install`), run `git intention init` again.
 
 ## Remove it from a project
 
@@ -159,10 +161,10 @@ Deleting the branch is the step that matters:
 
 - Without it, the commit hook stops tagging and the Claude hooks stop capturing,
   even if you leave them installed.
-- What's left is harmless: a small hook script, and the hook entries in
+- What's left is harmless: two small hook scripts, and the hook entries in
   `.claude/settings.local.json`, which you can delete.
-- `Intention:` trailers already in your commits stay. They're plain text, and git
-  and other tools ignore them.
+- `Intention:` and `Clarification:` trailers already in your commits stay. They're
+  plain text, and git and other tools ignore them.
 - If you had your own `commit-msg` or `post-merge` hook before `init`, it was renamed
   to `<hook>.pre-intention`. Rename it back instead of deleting.
 
@@ -184,13 +186,16 @@ This installs four things:
 - **A `Stop` hook** that closes what the agent filed when its turn ends, once its work is committed.
 - **The `git-intention` skill**, which holds the filing rules:
 
-| Your prompt is… | The agent runs | Its commits are tagged |
+| Your prompt is… | The agent runs | Commits in that turn get |
 |---|---|---|
 | a new goal any model would need to rebuild the project | `git intention new --inbox N --commit` | `Intention: <id>` |
 | feedback on *its own* output ("that's wrong", "use X instead") | `git intention clarify --inbox N` | `Clarification: <id>` |
-| "keep going" on what it was just doing | `git intention reopen --inbox N` | as before |
-| a testable requirement every model must meet | `git intention spec feature add <slug> --inbox N` | not tagged |
-| a question, an explanation request or a git chore | `git intention inbox drop N` | not tagged |
+| "keep going" on what it was just doing | `git intention reopen --inbox N` | the same trailer as last turn |
+| a testable requirement every model must meet | `git intention spec feature add <slug> --inbox N` | no trailer |
+| a question, an explanation request or a git chore | `git intention inbox drop N` | no trailer |
+
+The last two don't open anything, so their commits stay untagged (unless you
+opened something by hand that is still open).
 
 The rule of thumb the skill uses: *would a different model, replaying the earlier
 prompts, still need this one?* If yes, it's an intention. If not, it's a
@@ -227,15 +232,17 @@ git intention prompt              # print the current prompt, e.g. to paste into
   `clarify` opens a clarification. Until it's closed, a `commit-msg` hook adds
   `Intention: <id>` (or `Clarification: <id>`) to every commit on the branch,
   whoever makes it: you, an agent or your IDE.
-- **Closing:** the next `new` or `clarify`, `git intention done`, or the end of an
-  agent's turn (the Claude `Stop` hook, only for what that session opened, and only
-  once its work is committed). After that, commits are untagged: chores, version
-  bumps and drive-by fixes don't have to belong to an intention.
+- **Closing:** the next `new` or `clarify`, `git intention done`, a merge that moves
+  the branch to another intention, or the end of an agent's turn. The Claude `Stop`
+  hook closes only what that session filed, and only once its work is committed, so
+  an intention you open by hand stays open across agent turns. After closing,
+  commits are untagged: chores, version bumps and drive-by fixes don't have to
+  belong to an intention.
 - **Uncommitted work stays with what's open.** `new` refuses to start while you
   have uncommitted changes, so they can't be credited to the new intention.
   `--commit` commits them to the open item first.
-- **Merges are noticed.** A `post-merge` hook, and a check at the start of every
-  `git intention` command, pick up intentions that arrive from other branches. See
+- **Merges are noticed.** A `post-merge` hook, and a check at the start of most
+  `git intention` commands, pick up intentions that arrive from other branches. See
   [Pull requests and merges](#pull-requests-and-merges).
 - **Labelling a run is up to you.** If the model wasn't recorded (as with
   `claude -p`), run `git intention runs --model opus --agent claude`.
@@ -301,14 +308,19 @@ main:   #1 ─ #2 ─┬─ #3a "due dates" ──┬─ ⑂ merge node   ← ma
 replay of main:  #1, #2, #3a, #3b   (the merge node has no prompt)
 ```
 
+- **The records travel separately from the code.** A pull request's commits carry
+  only ids. The intentions themselves are on the author's `intentions` branch, so
+  the author runs `git intention push`, and you run `git intention pull`. If a
+  merged commit names an intention you don't have yet, you get a warning telling you
+  to pull.
 - **All three GitHub merge methods work.** A merge commit carries the intentions
-  of the commits it brings in. For a squash, the ids are read from the trailers
-  GitHub copies into the squash message. A rebase keeps the trailers.
+  of the commits it brings in. A rebase keeps the trailers. A squash works as long
+  as the squash message keeps the commit messages, which is GitHub's default. If
+  your repo squashes with the PR title only, the ids are lost; put the
+  `Intention: <id>` line in the PR description and use "title and description".
 - **When merges are noticed:** a `post-merge` hook runs on `git merge` and
-  `git pull`. Every `git intention` command also checks for new merges, which
+  `git pull`. Most `git intention` commands also check for new merges first, which
   covers `pull --rebase` and merges done on GitHub.
-- **Unknown ids:** if a commit names an intention your `intentions` branch doesn't
-  have yet, you get a warning to run `git intention pull`.
 - **No `gh`?** Use `--commits A..B` (or one commit) instead of `--pr`, with the
   prompt as text: `git intention new --commits main~3..main "Add CSV export"`.
 - **A late clarification** (a fix to #1 that lands after #3) is shown under #1 in
@@ -357,18 +369,18 @@ that run's path.
 
 | Command | What it does |
 |---|---|
-| `init` | Set up the repo: the `intentions` branch, the commit hook, and a base commit if the repo is empty. Safe to run again. |
-| `status` (or no command) | Current branch, intention, replay queue, inbox |
+| `init` | Set up the repo: the `intentions` branch, the `commit-msg` and `post-merge` hooks, and a base commit if the repo is empty. Safe to run again. |
+| `status` (or no command) | Current branch, intention, what's open, replay queue, inbox |
 | `new [TEXT] [-t TITLE] [--commit] [--inbox N] [--root]` | Add an intention after the current one |
 | `new --base COMMIT [TEXT]` | Start a new tree whose replays begin at an earlier commit, adopting the commits since |
 | `new --pr N [--body]` / `new --commits RANGE TEXT` | Record work that's already committed (a merged PR, or a range) as an intention |
 | `clarify [TEXT] [--on ID] [--inbox N] [--send]` | Attach a clarification and open it. `--send` also passes it to the run's agent. |
-| `clarify --pr N [--on ID]` / `clarify --commits RANGE TEXT` | Record committed work as a clarification |
+| `clarify --pr N [--on ID] [--body]` / `clarify --commits RANGE TEXT` | Record committed work as a clarification |
 | `done` | Close the open intention or clarification; later commits stay untagged |
 | `reopen [--inbox N]` | Open the last closed item again |
 | `edit ID [-t TITLE] [-e]` | Fix an intention's title or prompt (affects future replays) |
 | `prompt [ID]` | Print a raw prompt |
-| `log [BRANCH] [-p]` | A run's intentions with commits and clarifications |
+| `log [BRANCH] [-p]` | A run's intentions with their commits (tagged, untagged, adopted) and clarifications |
 | `tree [-v]` | The whole tree and every run's head |
 | `show [ID]` | One intention: prompt, runs, clarifications, features |
 | `runs [--model M --agent A --note N]` | List runs, or label the current one |
@@ -430,7 +442,7 @@ intentions/<id>.json                  prompt, title, parent; roots also: base co
                                       merge nodes: kind "merge" and the merged parents
 runs/<branch>.json                    head intention, replay queue, agent, model, fork origin,
                                       the commit each intention started at
-clarifications/<intention>/<id>.json  text, branch, model
+clarifications/<intention>/<id>.json  text, branch, model; attached commits for --pr/--commits
 specs/features.json                   the feature map
 specs/files/<path>                    spec test files
 config.json                           test command, agents
@@ -448,7 +460,8 @@ config.json                           test command, agents
   when it can. Otherwise it merges file by file, and when both sides changed the
   same file, your local copy wins and is reported.
 - **Local-only state:** the inbox, what's open on each branch, and the last test
-  results are kept in `.git/intention/`.
+  results are kept in `.git/intention/`. What's open isn't shared: a commit you make
+  on another machine is untagged until you `new`, `clarify` or `reopen` there.
 
 More detail and the reasoning behind the choices: [docs/DESIGN.md](docs/DESIGN.md).
 
@@ -471,6 +484,8 @@ More detail and the reasoning behind the choices: [docs/DESIGN.md](docs/DESIGN.m
 
 - **Spans follow first-parent history.** A merge commit stands for everything it
   brings in; the commits on the merged side aren't placed one by one.
+- **Squash merges with the PR title only lose the trailers.** See
+  [Pull requests and merges](#pull-requests-and-merges).
 - **Tests are shell commands.** Pass or fail is the exit code. There's no
   LLM-judged scoring yet.
 - **No automatic model recording in Claude's `-p` mode.** Label the run with
@@ -487,7 +502,7 @@ python3 -m unittest discover -s tests -v     # end-to-end tests against temporar
 The code is in `git_intention/`:
 
 - `store.py`: plumbing reads and writes
-- `core.py`: intentions, runs, replay, specs
+- `core.py`: intentions, runs, open/close, merges, replay, specs
 - `hooks.py`: git and agent hooks, setup
 - `cli.py`: the command line
 - `assets/`: the agent skill and AGENTS.md snippet
