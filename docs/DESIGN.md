@@ -37,12 +37,10 @@
   branch; the `commit-msg` hook tags commits only while something is open
   (`Intention: <id>` or `Clarification: <id>`). It runs `commit-msg` rather than
   `prepare-commit-msg` so an empty, aborted message still aborts.
-- What's open is local state (`.git/intention/state.json`): it changes every agent
-  turn and means nothing to another clone, so it stays off the data branch.
-- Closing: `done`, the next `new`/`clarify`, a merge that moves the head, or the
-  Claude `Stop` hook. The Stop hook closes only what its own session opened (the
-  session id comes from the inbox item) and only when the tree is clean. A human's
-  `new` stays open across agent turns.
+- What's open is local state (`.git/intention/state.json`): it changes all the
+  time and means nothing to another clone, so it stays off the data branch.
+- Closing: `done`, the next `new`/`clarify`, or a merge that moves the head. Agents
+  are told to run `done` when they finish a request.
 - During a replay, every commit is tagged with the replay's current intention,
   whatever is open.
 - **Spans.** Each run records the commit each intention started on (`starts`).
@@ -78,23 +76,36 @@
   the same with an explicit range. Neither opens anything; the work is done.
 - **`clarify --pr N --on #K`** attaches the commits to a clarification instead.
 
-## Replay
-- A replay is a run with a `queue`.
-  - `next` commits leftovers, pops the next intention into `head`, and shows its prompt.
-  - `--agent` loops over `next` and runs the agent for you.
+## Replay: git-intention never runs an agent
+- A replay is a run with a `queue` and `replaying: true`. `replay` only creates the
+  branch (in a worktree) and the queue; `--agent`/`--model` are labels.
+- `next` commits leftovers, pops the next intention into `head`, and prints its
+  prompt with instructions to implement it, commit and call `next` again. So a single
+  kickoff prompt ("run `git intention next` and follow its instructions") drives any
+  agent through the whole replay, and `next --print` in a shell loop drives any CLI.
+  The last `next` marks the replay finished.
+- Merge nodes in the queue are passed through without a prompt.
 - Clarifications are never part of the queue.
+- Replay mode is read from the run record, not from an environment variable, so it
+  holds whatever launched the agent: `new` is refused and every commit is tagged
+  with the intention being replayed.
 - `--from B@X` starts at `boundary(B, X)` and queues only the path after X.
 - `fork` is the same thing without a queue.
-- Agents run with `GIT_INTENTION_REPLAY=1`. The capture hooks ignore anything with
-  that set, so a replayed model can't add intentions.
+- Why no agent integration: running hundreds of models means hundreds of harnesses,
+  flags and sandboxes that change often (Codex dropped `--full-auto`, for one).
+  A prompt protocol (`next`) and labels keep git-intention out of that.
 
-## Capture and classification
-- Hooks don't classify. They save the raw prompt to a local inbox
-  (`.git/intention/inbox.json`) and add context asking the agent to file it.
+## Capture and classification: one set of instructions
+- `setup` writes the rules into `AGENTS.md` and makes `CLAUDE.md` import it. That is
+  the only integration, and it's the same for every agent.
 - The agent already understands the conversation, so it's best placed to tell a new
-  goal from a correction of its own output. The skill gives it the rules.
-- Hook capture works for Claude Code. For other agents, AGENTS.md instructions have
-  them call the CLI directly.
+  goal from a correction of its own output. It files the user's words verbatim with
+  the CLI.
+- Trade-off: no hook guarantees the prompt is captured, or captured verbatim.
+  Consistency across agents was worth more; `new` echoes what it saved and `edit`
+  fixes it.
+- Untracked instruction files are copied into new worktrees, which don't get
+  untracked files otherwise.
 
 ## Specs
 - A feature has an `intention` it applies from (or none, meaning always), a list of

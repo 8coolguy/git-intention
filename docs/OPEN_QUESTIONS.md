@@ -23,7 +23,7 @@ intention.
 
 **Options to consider:**
 - **Black-box tests only.** Test through the CLI, HTTP or other public surface the
-  prompts actually name, and say in the skill or spec that tests must be of this kind.
+  prompts actually name, and say in the AGENTS.md instructions or the spec that tests must be of this kind.
 - **Interface contract in the spec.** A feature gets a short contract (command
   names, endpoints) that is added to the prompt during replay, or kept as a
   separate replayed "spec intention".

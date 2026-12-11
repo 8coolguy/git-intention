@@ -90,7 +90,7 @@ def cmd_init(repo: Repo, a):
     for note in repo.init():
         print(f"✓ {note}")
     hint("record your first goal with `git intention new \"...\"`, or let your agent do it: "
-         "`git intention setup claude`")
+         "`git intention setup`")
     if int(git("rev-list", "--count", "HEAD", cwd=repo.root).strip() or 0) > 1:
         hint("existing project? `git intention new --base <commit> \"<what the code does>\"` lets "
              "replays rebuild it from that commit; the commits since are adopted as intention #1")
@@ -102,10 +102,9 @@ def cmd_status(repo: Repo, a):
         return
     print(hooks.describe(repo))
     run = repo.current_run()
-    if run.get("model") or run.get("agent"):
-        print(dim(f"run: agent={run.get('agent')} model={run.get('model')}"))
-    if run.get("queue"):
-        hint("`git intention next` moves to the next queued intention")
+    labels = ", ".join(f"{k}={run[k]}" for k in ("agent", "model") if run.get(k))
+    if labels:
+        print(dim(f"run: {labels}"))
 
 
 def pr_text(info: dict, body: bool) -> str:
@@ -116,14 +115,11 @@ def pr_text(info: dict, body: bool) -> str:
 
 
 def cmd_new(repo: Repo, a):
-    item, commits = None, None
+    commits = None
     if a.pr is not None:
         info = repo.pr_info(a.pr)
         commits = repo.pr_commits(info)
         prompt = pr_text(info, a.body)
-    elif a.inbox is not None:
-        item = repo.peek_inbox(a.inbox)
-        prompt = item["prompt"]
     else:
         prompt = read_text(a.prompt, a.edit, "Write the prompt for this intention.\n"
                            "It is replayed verbatim to every model, so make it stand on its own.\n"
@@ -131,12 +127,15 @@ def cmd_new(repo: Repo, a):
     if a.commits:
         commits = repo.rev_range(a.commits)
     rec = repo.add_intention(prompt, title=a.title, root=a.root,
-                             source=a.source or ("agent" if item else "pr" if a.pr else "user"),
-                             commit_leftovers=a.commit, base=a.base, commits=commits, pr=a.pr,
-                             session=item.get("session") if item else None)
-    if item:
-        repo.take_inbox(a.inbox)
+                             source="pr" if a.pr else "user",
+                             commit_leftovers=a.commit, base=a.base, commits=commits, pr=a.pr)
     print(f"✓ new intention {label(repo, rec['id'])}")
+    lines = rec["prompt"].splitlines()
+    if lines != [rec["title"]]:
+        for ln in lines[:12]:
+            print(dim(f"  │ {ln}"))
+        if len(lines) > 12:
+            print(dim(f"  │ … {len(lines) - 12} more lines (`git intention prompt`)"))
     if rec.get("parent"):
         print(dim(f"  after {rec['parent']} on {rec['branch']}"))
     else:
@@ -149,43 +148,29 @@ def cmd_new(repo: Repo, a):
                   + (f" from PR #{a.pr}" if a.pr else "")))
         hint("its work is already done, so nothing is open; new commits stay untagged")
     else:
-        hint("open: commits on this branch are tagged with it until `git intention done`, "
-             "the next `new`, or the end of the agent's turn")
+        hint("open: commits on this branch are tagged with it until `git intention done` "
+             "or the next `new`")
 
 
 def cmd_clarify(repo: Repo, a):
-    item, commits = None, None
+    commits = None
     if a.pr is not None:
         info = repo.pr_info(a.pr)
         commits = repo.pr_commits(info)
         text = pr_text(info, a.body)
-    elif a.inbox is not None:
-        item = repo.peek_inbox(a.inbox)
-        text = item["prompt"]
     else:
         text = read_text(a.text, a.edit, "Clarification for the current intention (not replayed).")
     if a.commits:
         commits = repo.rev_range(a.commits)
     if not text:
         raise IntentionError("empty clarification")
-    rec = repo.add_clarification(text, on=a.on, commits=commits, pr=a.pr,
-                                 session=item.get("session") if item else None)
-    if item:
-        repo.take_inbox(a.inbox)
+    rec = repo.add_clarification(text, on=a.on, commits=commits, pr=a.pr)
     print(f"✓ clarification {rec['id']} on {label(repo, rec['intention'])} ({rec['branch']})")
     if commits:
         print(dim(f"  attached {len(commits)} existing commit(s)"
                   + (f" from PR #{a.pr}" if a.pr else "")))
     else:
         hint("open: commits are tagged `Clarification: " + rec["id"] + "` until `git intention done`")
-    if a.send:
-        run = repo.current_run()
-        agent = a.agent or run.get("agent")
-        if not agent:
-            raise IntentionError("no agent known for this run; pass --agent")
-        code = repo.run_agent(agent, run.get("model"), text, resume=True)
-        repo.commit_work(rec["id"], f"clarify: {text.splitlines()[0][:60]}", key="Clarification")
-        print(f"agent exited with {code}")
 
 
 def describe_item(repo: Repo, item: dict) -> str:
@@ -206,13 +191,7 @@ def cmd_done(repo: Repo, a):
 
 def cmd_reopen(repo: Repo, a):
     repo.require_init()
-    session = None
-    if a.inbox is not None:
-        session = repo.peek_inbox(a.inbox).get("session")
-    item = repo.reopen(session=session)
-    if a.inbox is not None:
-        repo.take_inbox(a.inbox)
-    print(f"✓ reopened {describe_item(repo, item)}")
+    print(f"✓ reopened {describe_item(repo, repo.reopen())}")
 
 
 def cmd_edit(repo: Repo, a):
@@ -359,7 +338,18 @@ def cmd_runs(repo: Repo, a):
     repo.require_init()
     if a.model or a.agent or a.note:
         run = repo.set_run(model=a.model, agent=a.agent, note=a.note)
-        print(f"✓ {run['branch']}: agent={run.get('agent')} model={run.get('model')}")
+        labels = ", ".join(f"{k}={run[k]}" for k in ("agent", "model", "note") if run.get(k))
+        print(f"✓ {run['branch']}: {labels}")
+        return
+    if a.json:
+        out = []
+        for r in repo.runs():
+            path = repo.run_path(r)
+            out.append({**{k: r.get(k) for k in ("branch", "agent", "model", "note", "head",
+                                                   "replay_of", "forked_from", "worktree")},
+                        "position": len(path), "queued": len(r.get("queue", [])),
+                        "finished": not r.get("queue") and not r.get("replaying")})
+        print(json.dumps(out, indent=2))
         return
     try:
         current = repo.current_branch()
@@ -383,23 +373,7 @@ def cmd_fork(repo: Repo, a):
     hint("new intentions here branch the tree from this point")
 
 
-def drive(cwd: str, agent: str, model: str | None):
-    repo = Repo(cwd)
-    while True:
-        it = repo.advance()
-        if not it:
-            break
-        print_prompt(repo, it, f"replaying on {repo.current_branch()} with {agent}"
-                     + (f" ({model})" if model else ""))
-        code = repo.run_agent(agent, model, it["prompt"])
-        repo.commit_work(it["id"])
-        if code != 0:
-            raise IntentionError(
-                f"{agent} exited with {code} during {it['id']}. Fix things up in {cwd}, then run "
-                "`git intention replay --resume` there.")
-    print(green(f"✓ replay finished on {repo.current_branch()}"))
-    hint(f"compare runs with `git intention test --all`, or keep going in {cwd} "
-         "with `git intention new`")
+KICKOFF = "Run `git intention next` and follow its instructions until the replay is complete."
 
 
 def cmd_replay(repo: Repo, a):
@@ -407,30 +381,27 @@ def cmd_replay(repo: Repo, a):
         n = repo.abort_replay()
         print(f"✓ dropped {n} queued intentions")
         return
-    if a.resume:
-        run = repo.current_run()
-        agent = a.agent or run.get("agent")
-        if not agent:
-            raise IntentionError("this run has no agent; pass --agent, or use `git intention next`")
-        drive(repo.root, agent, a.model or run.get("model"))
-        return
     if not a.branch:
-        raise IntentionError("give the new branch name, e.g. `git intention replay run/sonnet --agent claude --model sonnet`")
+        raise IntentionError("give the new branch name, e.g. "
+                             "`git intention replay run/deepseek --agent opencode --model deepseek-v3`")
     run, cwd = repo.start_replay(a.branch, tip=a.tip, source=getattr(a, "from"),
                                  agent=a.agent, model=a.model, worktree=a.worktree, here=a.here)
-    total = len(run["queue"])
-    print(f"✓ created {green(a.branch)} with {total} intentions queued")
+    labels = ", ".join(f"{k}={run[k]}" for k in ("agent", "model") if run.get(k))
+    print(f"✓ created {green(a.branch)} with {len(run['queue'])} intentions queued"
+          + (dim(f"  ({labels})") if labels else ""))
     if cwd != repo.root:
         print(f"  worktree: {cwd}")
-    print(dim("  clarifications are not replayed; the model only sees the intention prompts"))
-    if a.agent and not a.manual:
-        drive(cwd, a.agent, a.model)
-    else:
-        print("\nNext:")
-        if cwd != repo.root:
-            print(f"  cd {cwd}")
-        print("  git intention next          # shows intention #1; give it to your agent")
-        print("  git intention next --print  # or pipe it: git intention next --print | claude -p")
+    if not labels:
+        hint("label the run so results can be compared: "
+             "`git intention runs --agent NAME --model NAME` (inside the run)")
+    print("\nOpen any agent in " + ("that worktree" if cwd != repo.root else "this checkout")
+          + " and give it this one prompt:\n")
+    print(f"  {bold(KICKOFF)}\n")
+    print(dim("Unattended, with any agent CLI that takes a prompt:"))
+    if cwd != repo.root:
+        print(dim(f"  cd {cwd}"))
+    print(dim('  while p=$(git intention next --print); do your-agent "$p"; done'))
+    print(dim("Clarifications are never replayed: the model sees only the intention prompts."))
 
 
 def cmd_next(repo: Repo, a):
@@ -438,53 +409,22 @@ def cmd_next(repo: Repo, a):
     if not it:
         if a.print:
             sys.exit(1)
-        print("nothing queued: the replay is complete.")
-        hint("continue the project with `git intention new`")
+        print("The replay is complete: every intention has been implemented. Stop here.")
+        hint("to continue the project on this branch, record new goals with `git intention new`")
         return
     if a.print:
         print(it["prompt"])
         return
     run = repo.current_run()
     left = len(run["queue"])
-    print_prompt(repo, it, f"next intention on {run['branch']} ({left} left after this)")
-    hint("hand this prompt to the agent; commits are tagged automatically. "
-         "Run `git intention next` when it is done.")
-
-
-def cmd_inbox(repo: Repo, a):
-    if a.action == "drop":
-        for n in a.n:
-            repo.take_inbox(n)
-        print(f"✓ dropped {', '.join('#' + str(n) for n in a.n)}")
-        return
-    if a.action == "clear":
-        items = repo.inbox()
-        for i in items:
-            repo.take_inbox(i["n"])
-        print(f"✓ cleared {len(items)}")
-        return
-    if a.action == "show":
-        print(repo.peek_inbox(a.n[0])["prompt"])
-        return
-    items = repo.inbox()
-    if not items:
-        print("inbox is empty")
-        return
-    for i in items:
-        print(f"{bold('#' + str(i['n']))} {dim(i['created'])} {dim(i.get('branch') or '')}")
-        for ln in i["prompt"].splitlines()[:6]:
-            print(f"    {ln}")
-    hint("file each one with `new --inbox N`, `clarify --inbox N`, "
-         "`spec feature add SLUG --inbox N` or `inbox drop N`")
-
-
-def cmd_capture(repo: Repo, a):
-    repo.require_init()
-    text = read_text(a.text, False, "")
-    if not text:
-        raise IntentionError("empty prompt")
-    n = repo.capture(text, agent=a.agent)
-    print(n)
+    path = repo.run_path(run)
+    print(f"REPLAY step {len(path)} of {len(path) + left} on {run['branch']}. "
+          "Implement this prompt as if the user had just typed it:\n")
+    print(">>> PROMPT")
+    print(it["prompt"])
+    print("<<< END PROMPT\n")
+    print("When it's done, commit your work and run `git intention next`."
+          + (" This is the last one." if not left else ""))
 
 
 def cmd_spec(repo: Repo, a):
@@ -510,13 +450,8 @@ def cmd_spec(repo: Repo, a):
         print(dim(f"test command: {cfg.get('test_command') or '(not set)'}"))
     elif act == "feature":
         if a.feature_action == "add":
-            desc = a.description or ""
-            if a.inbox is not None:
-                desc = (desc + "\n" if desc else "") + repo.peek_inbox(a.inbox)["prompt"]
             on = None if a.always else a.on
-            f = repo.add_feature(a.slug, a.title, desc, on=on, command=a.command)
-            if a.inbox is not None:
-                repo.take_inbox(a.inbox)
+            f = repo.add_feature(a.slug, a.title, a.description or "", on=on, command=a.command)
             print(f"✓ feature {f['id']}" + (dim(f" (applies from {f['intention']})") if f["intention"] else ""))
         elif a.feature_action == "rm":
             repo.remove_feature(a.slug)
@@ -630,28 +565,20 @@ def cmd_pull(repo: Repo, a):
 
 
 def cmd_setup(repo: Repo, a):
-    if a.target == "claude":
-        if not a.global_ and not repo.initialized:
-            for note in repo.init():
-                print(f"✓ {note}")
-        notes = hooks.setup_claude(repo.root if repo else None, a.global_)
-    else:
-        notes = hooks.setup_agents_md(repo.root)
-    for note in notes:
+    if not repo.initialized:
+        for note in repo.init():
+            print(f"✓ {note}")
+    for note in hooks.setup(repo.root):
         print(f"✓ {note}")
+    hint("any agent that reads AGENTS.md (or CLAUDE.md) now files your prompts itself")
 
 
 def cmd_hook(a):
     if a.name == "commit-msg":
         hooks.commit_msg_hook(a.args[0])
-    elif a.name == "claude-prompt":
-        hooks.claude_prompt_hook()
-    elif a.name == "claude-session":
-        hooks.claude_session_hook()
-    elif a.name == "claude-stop":
-        hooks.claude_stop_hook()
     elif a.name == "post-merge":
         hooks.post_merge_hook()
+    # claude-*: hooks from older versions; accepted and ignored so they can't block anything
 
 
 # ================================================================= parser
@@ -667,7 +594,6 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("prompt", nargs="*", help="prompt text; omit to open your editor, '-' for stdin")
     s.add_argument("-t", "--title")
     s.add_argument("-e", "--edit", action="store_true", help="open the editor")
-    s.add_argument("--inbox", type=int, metavar="N", help="use captured inbox prompt N")
     s.add_argument("--root", action="store_true", help="start a new tree instead of following the current intention")
     s.add_argument("--base", metavar="COMMIT",
                    help="start a new tree whose replays begin at this earlier commit; commits after it "
@@ -684,16 +610,12 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("text", nargs="*")
     s.add_argument("-e", "--edit", action="store_true")
     s.add_argument("--on", default="@", help="intention (default: current), e.g. #1 for a late fix")
-    s.add_argument("--inbox", type=int, metavar="N")
     s.add_argument("--pr", type=int, metavar="N", help="merged pull request N is this clarification")
     s.add_argument("--body", action="store_true", help="with --pr: include the PR description")
     s.add_argument("--commits", metavar="RANGE", help="attach existing commits (A..B, or one commit)")
-    s.add_argument("--send", action="store_true", help="also send it to this run's agent (resumes its session)")
-    s.add_argument("--agent")
 
     sub.add_parser("done", help="close the open intention or clarification; later commits stay untagged")
-    s = sub.add_parser("reopen", help="tag commits with what was last closed again")
-    s.add_argument("--inbox", type=int, metavar="N", help="drop inbox prompt N (a \"keep going\")")
+    sub.add_parser("reopen", help="tag commits with what was last closed again")
 
     s = sub.add_parser("edit", help="edit an intention's prompt or title")
     s.add_argument("id")
@@ -717,6 +639,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--model")
     s.add_argument("--agent")
     s.add_argument("--note")
+    s.add_argument("--json", action="store_true", help="all runs as JSON, for scripts")
 
     s = sub.add_parser("fork", help="branch the tree: new branch at the end of an intention")
     s.add_argument("branch")
@@ -724,30 +647,20 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--worktree", metavar="DIR")
     s.add_argument("--no-checkout", action="store_true")
 
-    s = sub.add_parser("replay", help="recreate the project on a new branch by replaying intentions")
+    s = sub.add_parser("replay", help="queue every prompt on a new branch for an agent to rebuild")
     s.add_argument("branch", nargs="?")
+    s.add_argument("--agent", help="label: the agent that will do the replay")
+    s.add_argument("--model", help="label: the model it uses")
     s.add_argument("--tip", default="@", help="replay up to this intention (default: current)")
     s.add_argument("--from", metavar="BRANCH@INTENTION",
                    help="reuse that branch's work up to INTENTION and replay only the rest")
-    s.add_argument("--agent", help="agent to drive automatically (claude, codex, ...)")
-    s.add_argument("--model")
     s.add_argument("--worktree", metavar="DIR", help="where to check it out (default: sibling directory)")
     s.add_argument("--here", action="store_true", help="check out in this working tree instead of a worktree")
-    s.add_argument("--manual", action="store_true", help="queue only; step with `git intention next`")
-    s.add_argument("--resume", action="store_true", help="continue an automatic replay on this branch")
     s.add_argument("--abort", action="store_true", help="drop the remaining queue on this branch")
 
     s = sub.add_parser("next", help="move a replay to its next intention")
     s.add_argument("--print", action="store_true", help="print only the raw prompt (for piping to an agent)")
     s.add_argument("--no-commit", action="store_true")
-
-    s = sub.add_parser("inbox", help="prompts captured by agent hooks, waiting to be filed")
-    s.add_argument("action", nargs="?", choices=["list", "show", "drop", "clear"], default="list")
-    s.add_argument("n", nargs="*", type=int)
-
-    s = sub.add_parser("capture", help="add a prompt to the inbox (for custom agent hooks)")
-    s.add_argument("text", nargs="*")
-    s.add_argument("--agent")
 
     s = sub.add_parser("spec", help="feature map and tests shared by all runs")
     ss = s.add_subparsers(dest="spec_action")
@@ -761,7 +674,6 @@ def build_parser() -> argparse.ArgumentParser:
     fa.add_argument("--on", default="@", help="intention it applies from (default: current)")
     fa.add_argument("--always", action="store_true", help="applies to every intention")
     fa.add_argument("--command", help="test command for this feature ({tests} = its test files)")
-    fa.add_argument("--inbox", type=int, metavar="N")
     fr = fs.add_parser("rm")
     fr.add_argument("slug")
     fset = fs.add_parser("set")
@@ -793,7 +705,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("-v", "--verbose", action="store_true")
     s.add_argument("--json", action="store_true")
 
-    s = sub.add_parser("config", help="show or set config (e.g. agents.aider)")
+    s = sub.add_parser("config", help="show or set config (e.g. test_command)")
     s.add_argument("key", nargs="?")
     s.add_argument("value", nargs="?", help="JSON value")
 
@@ -801,10 +713,7 @@ def build_parser() -> argparse.ArgumentParser:
         s = sub.add_parser(name, help=f"{name} the intentions branch")
         s.add_argument("remote", nargs="?", default="origin")
 
-    s = sub.add_parser("setup", help="connect an agent so it files intentions for you")
-    s.add_argument("target", choices=["claude", "agents-md"])
-    s.add_argument("--global", dest="global_", action="store_true",
-                   help="install for every repo (~/.claude) instead of this one")
+    sub.add_parser("setup", help="write the agent instructions (AGENTS.md, imported by CLAUDE.md)")
 
     sub.metavar = "{" + ",".join(c for c in sub.choices) + "}"  # before `hook`: keep it unlisted
     s = sub.add_parser("hook")
@@ -818,13 +727,13 @@ COMMANDS = {
     "init": cmd_init, "status": cmd_status, None: cmd_status, "new": cmd_new,
     "clarify": cmd_clarify, "done": cmd_done, "reopen": cmd_reopen, "edit": cmd_edit, "prompt": cmd_prompt, "log": cmd_log,
     "tree": cmd_tree, "show": cmd_show, "runs": cmd_runs, "fork": cmd_fork,
-    "replay": cmd_replay, "next": cmd_next, "inbox": cmd_inbox, "capture": cmd_capture,
+    "replay": cmd_replay, "next": cmd_next,
     "spec": cmd_spec, "test": cmd_test, "config": cmd_config, "push": cmd_push,
     "pull": cmd_pull, "setup": cmd_setup,
 }
 
 # commands that skip the check for intentions that arrived by merge
-NO_RECONCILE = {"init", "setup", "push", "pull", "capture", "inbox", "config", "prompt"}
+NO_RECONCILE = {"init", "setup", "push", "pull", "config", "prompt"}
 
 
 def main(argv=None):
@@ -836,12 +745,6 @@ def main(argv=None):
             pass
         return 0
     try:
-        if a.cmd == "setup" and a.global_:
-            if a.target != "claude":
-                raise IntentionError("--global only applies to `setup claude`")
-            for note in hooks.setup_claude(None, True):
-                print(f"✓ {note}")
-            return 0
         repo = Repo()
         if a.cmd not in NO_RECONCILE and repo.initialized:
             try:

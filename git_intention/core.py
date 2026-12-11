@@ -1,4 +1,4 @@
-"""Domain model: intentions (a tree), runs (branches), clarifications, specs, inbox."""
+"""Domain model: intentions (a tree), runs (branches), clarifications, specs."""
 
 from __future__ import annotations
 
@@ -20,7 +20,6 @@ from .store import Store
 
 TRAILER = "Intention"
 CLAR_TRAILER = "Clarification"
-REPLAY_ENV = "GIT_INTENTION_REPLAY"
 # trailer lines, also found inside squash-merge bodies
 REF_LINE = re.compile(r"^[ \t*-]*(Intention|Clarification):[ \t]*([0-9a-f]{6,40})[ \t]*$",
                       re.M | re.I)
@@ -29,20 +28,6 @@ DEFAULT_CONFIG = {
     "test_command": None,      # e.g. "pytest -q {tests}"; {tests} = the feature's spec files
     "test_setup": None,        # run once in each test worktree, e.g. "npm ci"
     "test_timeout": 600,
-    "agents": {
-        "claude": {
-            "cmd": ["claude", "-p", "--dangerously-skip-permissions"],
-            "model_args": ["--model", "{model}"],
-            "continue_args": ["--continue"],
-            "prompt": "stdin",
-        },
-        "codex": {
-            "cmd": ["codex", "exec", "--full-auto"],
-            "model_args": ["-m", "{model}"],
-            "continue_cmd": ["codex", "exec", "resume", "--last"],
-            "prompt": "arg",
-        },
-    },
 }
 
 
@@ -118,11 +103,7 @@ class Repo:
     def config(self) -> dict:
         cfg = copy.deepcopy(DEFAULT_CONFIG)
         stored = self.store.read_json("config.json", {}) or {}
-        for key, value in stored.items():
-            if key == "agents":
-                cfg["agents"].update(value)
-            else:
-                cfg[key] = value
+        cfg.update({k: v for k, v in stored.items() if k != "version"})
         return cfg
 
     def set_config(self, key: str, value):
@@ -394,11 +375,11 @@ class Repo:
     def add_intention(self, prompt: str, title: str | None = None, root: bool = False,
                       source: str = "user", commit_leftovers: bool = False,
                       base: str | None = None, commits: list[str] | None = None,
-                      pr: int | None = None, session: str | None = None) -> dict:
+                      pr: int | None = None) -> dict:
         """Append an intention after the run's head, or start a new tree (root).
 
-        The new intention is *open*: commits on this branch are tagged with it until the
-        agent's turn ends, `git intention done`, or the next `new`/`clarify`.
+        The new intention is *open*: commits on this branch are tagged with it until
+        `git intention done` or the next `new`/`clarify`.
 
         `base` makes a root whose replays start at that earlier commit. Existing commits
         between `base` and HEAD are adopted by the root, since they can't get trailers
@@ -448,7 +429,7 @@ class Repo:
         self.write({f"intentions/{iid}.json": rec, **self.save_run_changes(run)},
                    f"intention {iid}: {rec['title']}")
         if not commits:
-            self.set_open("intention", iid, iid, run["branch"], session)
+            self.set_open("intention", iid, iid, run["branch"])
         return rec
 
     def _commit_open(self, branch: str, fallback: str | None):
@@ -482,7 +463,7 @@ class Repo:
         raise IntentionError(f"unknown clarification {cid}")
 
     def add_clarification(self, text: str, on: str = "@", commits: list[str] | None = None,
-                          pr: int | None = None, session: str | None = None) -> dict:
+                          pr: int | None = None) -> dict:
         """Attach a clarification and open it: commits are tagged `Clarification: <id>`."""
         self.require_init()
         run = self.current_run()
@@ -505,7 +486,7 @@ class Repo:
         self.write(changes, f"clarify {iid} on {run['branch']}")
         if not commits:
             self.close(run["branch"])
-            self.set_open("clarification", cid, iid, run["branch"], session)
+            self.set_open("clarification", cid, iid, run["branch"])
         return rec
 
     def set_run(self, **fields) -> dict:
@@ -516,7 +497,7 @@ class Repo:
 
     # ============================================================ open / close
     # Which intention or clarification new commits belong to. Local to this clone
-    # (.git/intention/state.json): it changes every agent turn and means nothing elsewhere.
+    # (.git/intention/state.json): it changes all the time and means nothing elsewhere.
     def _state_file(self) -> str:
         return os.path.join(self.local, "state.json")
 
@@ -544,28 +525,26 @@ class Repo:
         branch = self._branch(branch)
         return self._state()["open"].get(branch) if branch else None
 
-    def set_open(self, kind: str, xid: str, iid: str, branch: str | None = None,
-                 session: str | None = None):
+    def set_open(self, kind: str, xid: str, iid: str, branch: str | None = None):
         branch = self._branch(branch)
         if not branch:
             return
         st = self._state()
-        st["open"][branch] = {"kind": kind, "id": xid, "intention": iid, "session": session,
-                              "opened": now()}
+        st["open"][branch] = {"kind": kind, "id": xid, "intention": iid, "opened": now()}
         self._save_state(st)
 
-    def close(self, branch: str | None = None, session: str | None = None) -> dict | None:
-        """Stop tagging commits. With `session`, only close what that agent session opened."""
+    def close(self, branch: str | None = None) -> dict | None:
+        """Stop tagging commits on the branch."""
         branch = self._branch(branch)
         st = self._state()
         item = st["open"].get(branch) if branch else None
-        if not item or (session is not None and item.get("session") != session):
+        if not item:
             return None
         st["last"][branch] = st["open"].pop(branch)
         self._save_state(st)
         return item
 
-    def reopen(self, branch: str | None = None, session: str | None = None) -> dict:
+    def reopen(self, branch: str | None = None) -> dict:
         branch = self._branch(branch)
         st = self._state()
         if branch in st["open"]:
@@ -574,7 +553,7 @@ class Repo:
             item = st["last"].get(branch)
             if not item:
                 raise IntentionError("nothing to reopen on this branch")
-        item = {**item, "session": session, "opened": now()}
+        item = {**item, "opened": now()}
         st["open"][branch] = item
         self._save_state(st)
         return item
@@ -756,6 +735,8 @@ class Repo:
             raise IntentionError(f"branch {branch} already exists")
         if worktree:
             git("worktree", "add", "-q", "-b", branch, worktree, commit, cwd=self.root)
+            from .hooks import copy_instructions
+            copy_instructions(self.root, os.path.abspath(worktree))
             return os.path.abspath(worktree)
         if checkout:
             if is_dirty(self.root):
@@ -795,8 +776,6 @@ class Repo:
             head, queue, starts = None, path, {}
         if not start:
             raise IntentionError("the root intention has no base commit to start from")
-        if agent and agent not in self.config()["agents"]:
-            raise IntentionError(f"unknown agent {agent}; configure it with `git intention config`")
         wt = None if here else (worktree or self.default_worktree(new_branch))
         cwd = self._make_branch(new_branch, start, wt, checkout=True)
         run = self._blank_run(new_branch, head, queue=queue, model=model, agent=agent,
@@ -835,33 +814,6 @@ class Repo:
         run.pop("replaying", None)
         self.write(self.save_run_changes(run), f"replay {run['branch']}: abort")
         return n
-
-    def agent_command(self, agent: str, model: str | None, prompt: str,
-                      resume: bool = False) -> tuple[list[str], str | None]:
-        spec = self.config()["agents"].get(agent)
-        if not spec:
-            raise IntentionError(f"unknown agent {agent}")
-        if resume and spec.get("continue_cmd"):
-            cmd = list(spec["continue_cmd"])
-        else:
-            cmd = list(spec["cmd"])
-            if model:
-                cmd += [a.replace("{model}", model) for a in spec.get("model_args", [])]
-            if resume:
-                cmd += spec.get("continue_args", [])
-        if any("{prompt}" in a for a in cmd):
-            return [a.replace("{prompt}", prompt) for a in cmd], None
-        if spec.get("prompt", "stdin") == "arg":
-            return cmd + [prompt], None
-        return cmd, prompt
-
-    def run_agent(self, agent: str, model: str | None, prompt: str, resume: bool = False) -> int:
-        cmd, stdin = self.agent_command(agent, model, prompt, resume)
-        env = {**os.environ, REPLAY_ENV: "1"}
-        try:
-            return subprocess.run(cmd, cwd=self.root, input=stdin, text=True, env=env).returncode
-        except FileNotFoundError:
-            raise IntentionError(f"agent command not found: {cmd[0]}") from None
 
     # ================================================================= specs
     def features(self) -> list[dict]:
@@ -1007,46 +959,6 @@ class Repo:
             git("worktree", "prune", cwd=self.root, check=False)
         return out
 
-    # ================================================================= inbox
-    def _inbox_file(self) -> str:
-        return os.path.join(self.local, "inbox.json")
-
-    def inbox(self) -> list[dict]:
-        try:
-            with open(self._inbox_file()) as fh:
-                return json.load(fh)
-        except (FileNotFoundError, json.JSONDecodeError):
-            return []
-
-    def _save_inbox(self, items):
-        os.makedirs(self.local, exist_ok=True)
-        tmp = self._inbox_file() + ".tmp"
-        with open(tmp, "w") as fh:
-            json.dump(items, fh, indent=2)
-        os.replace(tmp, self._inbox_file())
-
-    def capture(self, prompt: str, **meta) -> int:
-        items = self.inbox()
-        n = max((i["n"] for i in items), default=0) + 1
-        branch = current_branch(self.root)
-        items.append({"n": n, "prompt": prompt, "created": now(), "branch": branch, **meta})
-        self._save_inbox(items)
-        return n
-
-    def take_inbox(self, n: int) -> dict:
-        items = self.inbox()
-        item = next((i for i in items if i["n"] == n), None)
-        if not item:
-            raise IntentionError(f"inbox item #{n} not found (see `git intention inbox`)")
-        self._save_inbox([i for i in items if i["n"] != n])
-        return item
-
-    def peek_inbox(self, n: int) -> dict:
-        item = next((i for i in self.inbox() if i["n"] == n), None)
-        if not item:
-            raise IntentionError(f"inbox item #{n} not found (see `git intention inbox`)")
-        return item
-
     # ================================================================== sync
     def push(self, remote: str = "origin"):
         git("push", remote, f"{self.store.ref}:{self.store.ref}", cwd=self.root)
@@ -1107,10 +1019,9 @@ class Repo:
 
 
 def _shell(cmd: str, cwd: str, timeout: int) -> dict:
-    env = {**os.environ, REPLAY_ENV: "1"}
     try:
         p = subprocess.run(cmd, shell=True, cwd=cwd, capture_output=True, text=True,
-                           timeout=timeout, env=env)
+                           timeout=timeout)
     except subprocess.TimeoutExpired:
         return {"status": "timeout", "output": f"timed out after {timeout}s"}
     output = (p.stdout + p.stderr)[-4000:]

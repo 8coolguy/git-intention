@@ -28,12 +28,10 @@ class Flow(unittest.TestCase):
         os.chmod(agent, 0o755)
         self.env = {**os.environ, "PATH": f"{bindir}:{os.environ['PATH']}", "NO_COLOR": "1",
                     "HOME": self.tmp, "GIT_CONFIG_NOSYSTEM": "1"}
-        self.env.pop("GIT_INTENTION_REPLAY", None)
         self.repo = os.path.join(self.tmp, "proj")
         self.sh("git init -q proj && cd proj && git config user.email t@t && git config user.name t",
                 cwd=self.tmp)
         self.gi("init")
-        self.gi("config", "agents.fake", '{"cmd": ["fakeagent"], "prompt": "stdin"}')
 
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
@@ -64,6 +62,14 @@ class Flow(unittest.TestCase):
         out = self.sh(f"git log --first-parent --format='%(trailers:key=Intention,valueonly)%x1e' {ref}",
                       cwd=cwd)
         return [x.strip() for x in out.split("\x1e") if x.strip()]
+
+    def replay(self, branch, *args, agent="fakeagent"):
+        """`git intention replay`, then drive it the way the docs say: a loop over `next --print`."""
+        self.gi("replay", branch, *args)
+        wt = self.repo + "--" + branch.replace("/", "-")
+        self.sh(f'while p=$(git-intention next --print); do printf "%s\\n" "$p" | {agent}; done',
+                cwd=wt)
+        return wt
 
     def new(self, prompt, cwd=None, *extra):
         out = self.gi("new", prompt, *extra, cwd=cwd).stdout
@@ -97,8 +103,7 @@ class Flow(unittest.TestCase):
         self.gi("clarify", "use uppercase please")
         log = self.gi("log").stdout
         self.assertIn("clarified: use uppercase please", log)
-        self.gi("replay", "run/fake", "--agent", "fake", "--model", "m1")
-        wt = self.repo + "--run-fake"
+        wt = self.replay("run/fake", "--agent", "fake", "--model", "m1")
         with open(os.path.join(wt, "alpha.txt")) as fh:
             content = fh.read()
         self.assertIn("alpha: make alpha", content)
@@ -109,8 +114,7 @@ class Flow(unittest.TestCase):
         self.work("alpha")
         b = self.new("beta: make beta")
         self.work("beta")
-        self.gi("replay", "run/x", "--agent", "fake", "--model", "mx")
-        wt = self.repo + "--run-x"
+        wt = self.replay("run/x", "--agent", "fake", "--model", "mx")
         self.assertEqual(self.trailers(cwd=wt), [b, a])
         self.assertTrue(os.path.exists(os.path.join(wt, "beta.txt")))
         # continue working on the replayed branch: the tree branches after b
@@ -134,8 +138,7 @@ class Flow(unittest.TestCase):
         self.work("beta")
         self.new("gamma: make gamma")
         self.work("gamma")
-        self.gi("replay", "run/partial", "--from", "master@#2", "--agent", "fake")
-        wt = self.repo + "--run-partial"
+        wt = self.replay("run/partial", "--from", "master@#2")
         def txt(n):
             with open(os.path.join(wt, f"{n}.txt")) as fh:
                 return fh.read()
@@ -155,9 +158,16 @@ class Flow(unittest.TestCase):
         self.sh("echo mine > alpha.txt", cwd=wt)  # left uncommitted on purpose
         p = self.gi("new", "zeta", cwd=wt, check=False)
         self.assertIn("replay is in progress", p.stderr)
-        self.assertIn("beta: make beta", self.gi("next", cwd=wt).stdout)
+        self.assertIn("REPLAY in progress", self.gi("status", cwd=wt).stdout)
+        out = self.gi("next", cwd=wt).stdout
+        self.assertIn("REPLAY step 2 of 2", out)
+        self.assertIn(">>> PROMPT\nbeta: make beta\n<<< END PROMPT", out)
+        self.assertIn("commit your work and run `git intention next`", out)
         self.assertEqual(len(self.trailers(cwd=wt)), 1)  # leftovers auto-committed to alpha
-        self.assertIn("complete", self.gi("next", cwd=wt).stdout)
+        self.sh("echo b > beta.txt && git add -A && git commit -qm beta", cwd=wt)
+        self.assertEqual(len(self.trailers(cwd=wt)), 2)  # the agent's own commit is tagged too
+        self.assertIn("replay is complete", self.gi("next", cwd=wt).stdout)
+        self.assertNotIn("REPLAY", self.gi("status", cwd=wt).stdout)
 
     def test_fork_at_earlier_intention(self):
         a = self.new("alpha: make alpha")
@@ -186,8 +196,7 @@ class Flow(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(self.repo, "spec", "has_alpha.sh")))
         self.gi("spec", "command", "sh {tests}")
         # a "model" that only does alpha
-        self.gi("config", "agents.lazy", '{"cmd": ["sh", "-c", "cat >/dev/null; touch alpha.txt"]}')
-        self.gi("replay", "run/lazy", "--agent", "lazy")
+        self.replay("run/lazy", agent="sh -c 'cat >/dev/null; touch alpha.txt'")
         res = json.loads(self.gi("test", "master", "run/lazy", "--json").stdout)
         status = {r["branch"]: {k: v["status"] for k, v in r["features"].items()} for r in res}
         self.assertEqual(status["master"], {"alpha": "pass", "beta": "pass"})
@@ -199,38 +208,48 @@ class Flow(unittest.TestCase):
         # spec tests never entered any branch's code
         self.assertNotIn("has_alpha", self.sh("git log master run/lazy --name-only --format="))
 
-    def test_prompt_hook_captures_and_files(self):
+    def test_setup_writes_one_set_of_instructions(self):
+        self.gi("setup")
+        with open(os.path.join(self.repo, "AGENTS.md")) as fh:
+            agents = fh.read()
+        self.assertIn("git intention new --commit", agents)
+        self.assertIn("If a replay is in progress", agents)
+        with open(os.path.join(self.repo, "CLAUDE.md")) as fh:
+            self.assertEqual(fh.read().strip(), "@AGENTS.md")
+        self.gi("setup")  # idempotent
+        with open(os.path.join(self.repo, "AGENTS.md")) as fh:
+            self.assertEqual(fh.read().count("git-intention:begin"), 1)
+        self.assertEqual(self.sh("git status --porcelain"), "")  # both excluded from git
+        # replay worktrees get the (untracked) instructions too
         self.new("alpha: make alpha")
-        payload = json.dumps({"prompt": "add a beta file", "cwd": self.repo, "session_id": "s1"})
-        out = self.gi("hook", "claude-prompt", input=payload).stdout
-        ctx = json.loads(out)["hookSpecificOutput"]["additionalContext"]
-        self.assertIn("inbox #1", ctx)
-        self.assertIn("new --inbox 1", ctx)
-        self.gi("new", "--inbox", "1", "--commit")
-        self.assertEqual(self.gi("inbox").stdout.strip(), "inbox is empty")
-        self.assertIn("add a beta file", self.gi("log", "-p").stdout)
-        # slash commands and replays are not captured
-        self.gi("hook", "claude-prompt", input=json.dumps({"prompt": "/help", "cwd": self.repo}))
-        env = dict(self.env, GIT_INTENTION_REPLAY="1")
-        subprocess.run(["git-intention", "hook", "claude-prompt"], cwd=self.repo, env=env,
-                       input=json.dumps({"prompt": "x", "cwd": self.repo}), text=True)
-        self.assertEqual(self.gi("inbox").stdout.strip(), "inbox is empty")
+        self.gi("replay", "run/w")
+        self.assertTrue(os.path.exists(self.repo + "--run-w/AGENTS.md"))
+        # hooks from older versions do nothing and never fail
+        p = self.gi("hook", "claude-prompt", input=json.dumps({"prompt": "x", "cwd": self.repo}))
+        self.assertEqual(p.stdout, "")
 
-    def test_session_hook_records_model(self):
+    def test_setup_keeps_tracked_instruction_files(self):
+        self.sh("printf '# Project rules\n' > AGENTS.md && printf 'Be brief.\n' > CLAUDE.md && "
+                "git add -A && git commit -qm docs")
+        self.gi("setup")
+        with open(os.path.join(self.repo, "AGENTS.md")) as fh:
+            text = fh.read()
+        self.assertTrue(text.startswith("# Project rules\n"))
+        self.assertIn("git-intention:begin", text)
+        with open(os.path.join(self.repo, "CLAUDE.md")) as fh:
+            self.assertEqual(fh.read(), "Be brief.\n\n@AGENTS.md\n")
+
+    def test_replay_records_labels_for_comparison(self):
         self.new("alpha: make alpha")
-        payload = json.dumps({"cwd": self.repo, "model": "claude-opus-5-5"})
-        out = self.gi("hook", "claude-session", input=payload).stdout
-        self.assertIn("current intention #1", out)
-        self.assertIn("claude-opus-5-5", self.gi("runs").stdout)
-
-    def test_setup_claude_is_local_and_excluded(self):
-        self.gi("setup", "claude")
-        settings = self.read_json(".claude/settings.local.json")
-        self.assertIn("UserPromptSubmit", settings["hooks"])
-        self.gi("setup", "claude")  # idempotent
-        settings = self.read_json(".claude/settings.local.json")
-        self.assertEqual(len(settings["hooks"]["UserPromptSubmit"]), 1)
-        self.assertEqual(self.sh("git status --porcelain"), "")
+        self.work("alpha")
+        out = self.gi("replay", "run/ds", "--agent", "opencode", "--model", "deepseek-v3").stdout
+        self.assertIn("git intention next` and follow its instructions", out)
+        runs = {r["branch"]: r for r in json.loads(self.gi("runs", "--json").stdout)}
+        self.assertEqual((runs["run/ds"]["agent"], runs["run/ds"]["model"]),
+                         ("opencode", "deepseek-v3"))
+        self.assertFalse(runs["run/ds"]["finished"])
+        self.assertEqual(runs["run/ds"]["queued"], 1)
+        self.assertTrue(runs["master"]["finished"])
 
     def test_data_survives_on_other_branches_and_pull_merges(self):
         self.new("alpha: make alpha")
@@ -268,14 +287,13 @@ class Flow(unittest.TestCase):
         self.assertIn("add lib  (adopted)", log)
         self.assertNotIn("untagged", log)
         # replay starts at the old commit, so the agent rebuilds app/lib from the prompt
-        self.gi("replay", "run/re", "--agent", "fake")
-        wt = self.repo + "--run-re"
+        wt = self.replay("run/re")
         self.assertTrue(os.path.exists(os.path.join(wt, "readme.txt")))
         self.assertFalse(os.path.exists(os.path.join(wt, "lib.txt")))
         with open(os.path.join(wt, "app.txt")) as fh:
             self.assertIn("build the app", fh.read())
         # --from keeps the adopted work
-        self.gi("replay", "run/keep", "--from", "master@#1", "--manual")
+        self.gi("replay", "run/keep", "--from", "master@#1")
         self.assertTrue(os.path.exists(self.repo + "--run-keep/lib.txt"))
         self.assertIn(root, self.gi("show", "#1").stdout)
 
@@ -319,25 +337,6 @@ class Flow(unittest.TestCase):
             self.assertEqual(fh.read(), "alpha\n")
         self.assertTrue(b)
 
-    def test_stop_hook_closes_what_its_session_opened(self):
-        self.gi("hook", "claude-prompt",
-                input=json.dumps({"prompt": "alpha: x", "cwd": self.repo, "session_id": "s1"}))
-        self.gi("new", "--inbox", "1")
-        stop = lambda sid: self.gi("hook", "claude-stop",
-                                   input=json.dumps({"cwd": self.repo, "session_id": sid}))
-        stop("s2")  # another session
-        self.assertIn("open: intention", self.gi("status").stdout)
-        self.sh("echo wip > alpha.txt")
-        stop("s1")  # uncommitted work: stays open
-        self.assertIn("open: intention", self.gi("status").stdout)
-        self.sh("git add -A && git commit -qm alpha")
-        stop("s1")
-        self.assertIn("nothing open", self.gi("status").stdout)
-        # what a human opened is closed by `done` or the next `new`, not by an agent's turn
-        self.new("beta: by hand")
-        stop("s1")
-        self.assertIn("open: intention", self.gi("status").stdout)
-
     # ---------------------------------------------------------- merges / PRs
     def branch_with(self, name, prompt):
         """A feature branch off master with one intention and a commit."""
@@ -367,8 +366,7 @@ class Flow(unittest.TestCase):
         fa_tip = self.sh("git rev-parse fa").strip()
         self.assertIn(f"master ends at {fa_tip[:10]}", self.gi("show", ga).stdout)
         # a replay rebuilds both, in merge order, and ends on the merge node
-        self.gi("replay", "run/m", "--agent", "fake")
-        wt = self.repo + "--run-m"
+        wt = self.replay("run/m")
         self.assertEqual(self.trailers(cwd=wt), [gb, ga, a])
         self.assertTrue(os.path.exists(os.path.join(wt, "gb.txt")))
         self.assertIn("⑂ merge of", self.gi("status", cwd=wt).stdout + self.gi("log", cwd=wt).stdout)
@@ -445,14 +443,11 @@ class Flow(unittest.TestCase):
         self.assertIn("not a commit or range", p.stderr)
 
     def test_deleting_the_branch_turns_everything_off(self):
-        self.gi("setup", "claude")
+        self.gi("setup")
         self.new("alpha: make alpha")
         self.sh("git branch -D intentions")
         self.work("after")
         self.assertEqual(self.trailers()[:1], [])  # newest commit is untagged
-        out = self.gi("hook", "claude-prompt",
-                      input=json.dumps({"prompt": "hello", "cwd": self.repo})).stdout
-        self.assertEqual(out, "")
         self.assertIn("not set up", self.gi("status").stdout)
 
 
